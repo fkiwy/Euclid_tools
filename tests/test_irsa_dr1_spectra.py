@@ -96,6 +96,14 @@ def test_repeated_same_grism_requires_exact_product_and_roundtrips(tmp_path):
     np.testing.assert_allclose(saved["FLUX"].to_value(dr1.FLUX_UNIT), result["FLUX"].to_value(dr1.FLUX_UNIT))
 
 
+def test_empty_discovery_returns_typed_table():
+    empty = dr1.discover_spectra(ID, client=client_for(associations(0)))
+    assert len(empty) == 0
+    assert empty.colnames == ['grism', 'source_path', 'hdu_index', 'linking_parameter',
+                             'linking_id', 'retrieval_supported', 'tile_id']
+    assert [empty[name].dtype.kind for name in empty.colnames] == list('UUiUUbU')
+
+
 def test_no_products_and_unmatched_selector_are_distinct_from_errors():
     with patch.object(dr1, "_download") as download:
         assert irsa_tools.retrieve_spectrum(ID, release="dr1", client=client_for(associations(0))) is None

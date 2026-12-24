@@ -1,0 +1,69 @@
+THIRD-PARTY SPECTRAL TEMPLATE DATA
+==================================
+The Euclid_tools/FluxComp source code is MIT-licensed (see LICENSE in the
+software distribution). The spectral observations and template FITS files
+originated with third parties; the software licence is not an assertion that
+those data are MIT-licensed. Cite both the software and the original data.
+The 372 FITS files already present in v1.0.0 are retained unchanged in v2.0.0.
+
+Burgasser+2017 (30 spectra, M0–T9)
+---------------------------------
+Burgasser, A. J., and the SPLAT Development Team (2017), The SpeX Prism
+Library Analysis Toolkit (SPLAT): A Data Curation Model, ASInC, 14, 7.
+https://ui.adsabs.harvard.edu/abs/2017ASInC..14....7B/abstract
+https://arxiv.org/abs/1707.00062
+https://splat.physics.ucsd.edu/
+
+SPLAT requests citation of the toolkit and each original spectral data
+reference. SOURCE_REFERENCES.csv in this directory's Burgasser+2017 family
+records those references matched by both data/source keys in the existing
+FITS filenames against the SPLAT spectral metadata at:
+https://github.com/aburgasser/splat/blob/5aa1cff04c8a35e76e3702e756f41936c2349752/src/splat/db/spectral_data.csv
+The database labels all 30 entries published; LOOPER-NP (T1) and BURGASSER-NP
+(T9) are database reference strings, not ADS bibcodes. Confirm their original
+references with SPLAT/the data contributors. This match identifies the
+reported data sources; it does not verify each local FITS file against its
+upstream bytes or establish redistribution permission.
+
+The SPLAT software repository is MIT-licensed, but the SpeX Prism Spectral
+Libraries separately identify original-author/publisher rights and ask for
+attribution: https://www.cass.ucsd.edu/~ajb/browndwarfs/spexprism/about.html
+The Euclid_tools maintainer confirmed permission to redistribute these exact
+bundled spectra in Euclid_tools on 24 December 2026. This is not a blanket
+claim of sublicensing or downstream redistribution rights; consult the
+original data sources and applicable terms. Do not treat the SPLAT code
+licence as permission to relicense the data.
+
+Kesseli+2017 (324 spectra)
+-------------------------
+Kesseli, A. Y., West, A. A., Veyette, M., Harrison, B., Feldman, D., and
+Bochanski, J. J. (2017), An Empirical Template Library of Stellar Spectra for
+a Wide Range of Spectral Classes, Luminosity Classes, and Metallicities Using
+SDSS BOSS Spectra, ApJS, 230, 16.
+https://doi.org/10.3847/1538-4365/aa656d
+
+Original template dataset: https://doi.org/10.5281/zenodo.321394
+The deposited dataset explicitly carries CC BY 4.0:
+https://creativecommons.org/licenses/by/4.0/
+Credit the named creators and the original dataset; retain this notice and
+identify modifications, if any. This distribution retains the existing FITS
+files (no changes to their bytes in v2.0.0). The record's filenames, formats,
+and representative published MD5 checksums (A0.fits, A0_Giant.fits, A1.fits)
+match the bundled files.
+
+Theissen+2022 (18 spectra, L0–L2, L4, L7–Y0)
+------------------------------------------
+Theissen, C. A., et al. (2022), Keck NIRES Spectral Standards for L, T, and Y
+Dwarfs, Research Notes of the AAS, 6, 151.
+https://ui.adsabs.harvard.edu/abs/2022RNAAS...6..151T/abstract
+The original data-behind-the-figure ReadMe.txt is retained in Theissen+2022,
+including the full author list and source identifications. RNAAS publishes
+research notes under CC BY 4.0 according to its author guidelines:
+https://journals.aas.org/research-note-preparation-guidelines/
+https://creativecommons.org/licenses/by/4.0/
+The Euclid_tools maintainer confirmed permission to redistribute these exact
+supplementary FITS files in Euclid_tools on 24 December 2026. The article-wide
+policy alone is not treated as an independently verified file-level grant.
+Consult the original data source and applicable terms for further
+redistribution. The 2.0.0 uncertainty-alignment correction changes the
+loader's selection of samples, not the original FITS data.

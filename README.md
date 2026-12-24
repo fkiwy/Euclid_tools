@@ -3,7 +3,7 @@
 [![astropy](https://img.shields.io/badge/powered%20by-AstroPy-orange.svg?style=flat)](https://www.astropy.org/)
 
 Python tools for retrieving, visualizing, and comparing spectra and image cutouts
-from **Euclid Q1 and DR1-Foundation**. The singular retrieval methods default
+from **Euclid Q1 and DR1-Foundation** (v2.0.0). The singular retrieval methods default
 to Q1; select DR1 explicitly with `release="dr1"`. Query the MER catalog through ESA or
 IRSA, plot NISP spectra and VIS/Y/J/H images, and compare spectra with bundled
 template libraries.
@@ -16,16 +16,18 @@ template libraries.
 - [API guide](#api-guide)
 - [Examples](#examples)
 - [Release and archive guides](#release-and-archive-guides)
+- [Migration from v1.0.0](#migration-from-v100)
 - [Development](#development)
 - [Troubleshooting](#troubleshooting)
 - [Citation](#citation)
+- [Licence and third-party data](#licence-and-third-party-data)
 
 ## Installation
 
-Requires **Python 3.10 or newer**. From a terminal:
+Requires **Python 3.10 or newer**. Once the v2.0.0 tag has been published, install that exact version from a terminal:
 
 ```bash
-git clone https://github.com/fkiwy/Euclid_tools.git
+git clone --branch v2.0.0 https://github.com/fkiwy/Euclid_tools.git
 cd Euclid_tools
 python -m venv .venv
 ```
@@ -113,8 +115,8 @@ calibration are inferred. See [release support](docs/DR1_FOUNDATION.md).
 Implementation code lives in `src/`, tests in `tests/`, and package metadata and
 dependencies in `pyproject.toml`. The root-level `euclid_tools/` and `flux_comp/`
 directories are compatibility loaders for users importing directly from a clone;
-they are not included in installed distributions. Both public package names and
-their existing APIs are preserved.
+they are not included in installed distributions. Both public package names
+remain available; see [migration notes](#migration-from-v100) for API changes.
 
 The toolset consists of several scripts and modules:
 
@@ -469,7 +471,27 @@ sed.plot(reference_on_top=False, spec_uncertainty=True, open_plot=False, output_
 - [Explicit DR1 Vega convention](docs/DR1_VEGA_CALIBRATION.md)
 - [Validation records and reproduction](docs/VALIDATION.md)
 
+## Migration from v1.0.0
+
+For the complete list of changes and scientific qualifications, see the
+[Changelog](CHANGELOG.md). Two v1.0.0 interfaces were removed:
+
+| v1.0.0 | v2.0.0 |
+| --- | --- |
+| `euclid_tools.spectrum_plotter.plot_spectrum()` | Build a `flux_comp.core.WaveFlux`, add it to an `SED`, and call `SED.plot()`. See [Example 1](#example-1-retrieving-and-plotting-a-spectrum). |
+| `esa_tools.mask_bad_values()` / `irsa_tools.mask_bad_values()` | `euclid_tools.shared.remove_bad_values(spectrum, mask_func)`; provide a release-appropriate discard predicate. |
+
+Q1 remains the default for singular retrieval methods; DR1 callers must select
+`release="dr1"` and the appropriate catalog/grism/tile as required. The runnable
+ESA and IRSA examples explicitly use DR1 Deep Survey by default. Existing
+Theissen+2022 uncertainty-dependent comparisons should be re-evaluated if they
+used an older loader: v2.0.0 fixes the selection of uncertainty values so that
+wavelength, flux and uncertainty refer to the same original-order pixels.
+
 ## Development
+
+For development, clone the repository without `--branch v2.0.0` to follow its
+default branch.
 
 From the repository root, with your virtual environment activated:
 
@@ -512,6 +534,27 @@ remain alongside `flux_comp` in wheels and source distributions.
 
 ## Citation
 
-If you use `Euclid_tools` in your work, please cite it using the following:
+Please cite `Euclid_tools` using the version you actually used. Structured
+software citation metadata is provided in [CITATION.cff](CITATION.cff).
 
-[![DOI](https://img.shields.io/badge/DOI-10.5281/zenodo.17846221-blue)](https://doi.org/10.5281/zenodo.17846221)
+- **v2.0.0:** [GitHub release](https://github.com/fkiwy/Euclid_tools/releases/tag/v2.0.0).
+  Use the version-specific Zenodo DOI when this release has been archived;
+  do not use the v1.0.0 DOI for v2.0.0.
+- **v1.0.0:** [Zenodo archive, DOI 10.5281/zenodo.17846221](https://doi.org/10.5281/zenodo.17846221).
+- **All releases:** [GitHub releases](https://github.com/fkiwy/Euclid_tools/releases).
+
+For the Euclid Q1 brown dwarf search that used the first release, see Kiwy et
+al. (2026), [A Search for Late-type Brown Dwarfs in the Euclid Quick Data Release
+1](https://doi.org/10.3847/1538-3881/ae2fb7), AJ, 171, 108.
+When using the spectral template libraries, also cite their original sources.
+
+## Licence and third-party data
+
+The software code is distributed under the [MIT licence](LICENSE). The
+bundled third-party spectra have distinct provenance and rights information;
+see the [template data notices](src/flux_comp/templates/NOTICE.txt) and the
+[SPLAT source references](src/flux_comp/templates/Burgasser+2017/SOURCE_REFERENCES.csv).
+The data notice is included in installed distributions as well as the source
+archive. Package metadata lists the software licence and the data notice
+separately instead of asserting an aggregate licence for the entire archive.
+The original FITS files are unchanged in v2.0.0.

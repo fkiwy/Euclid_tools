@@ -2740,23 +2740,22 @@ class TemplateProvider:
                 continue
             if print_template_info:
                 print(template_info)
-            template = fits.open(template_path)
-            data = template[0].data
-            wave0, flux0, unc0 = data[3][0], data[3][1], data[3][2]
-            wave1, flux1, unc1 = data[2][0], data[2][1], data[2][2]
-            wave2, flux2, unc2 = data[1][0], data[1][1], data[1][2]
-            wave3, flux3, unc3 = data[0][0], data[0][1], data[0][2]
-            wave0, flux0 = trim(wave0, flux0, 1.00, 1.15)
-            wave1, flux1 = trim(wave1, flux1, 1.15, 1.33)
-            wave2, flux2 = trim(wave2, flux2, 1.43, 1.80)
-            wave3, flux3 = trim(wave3, flux3, 1.93, 2.40)
-            _, unc0 = trim(wave0, unc0, 1.00, 1.15)
-            _, unc1 = trim(wave1, unc1, 1.15, 1.33)
-            _, unc2 = trim(wave2, unc2, 1.43, 1.80)
-            _, unc3 = trim(wave3, unc3, 1.93, 2.40)
-            wavelength = np.concatenate([wave0, wave1, wave2, wave3]) * u.um
-            flux = np.concatenate([flux0, flux1, flux2, flux3]) * u.Jy
-            uncertainty = np.concatenate([unc0, unc1, unc2, unc3]) * u.Jy
+            # Apply identical native-pixel boundaries to the wavelength,
+            # flux and uncertainty of each order before concatenation. Do not
+            # use an already-trimmed wavelength array to slice native errors.
+            segments = []
+            with fits.open(template_path) as template:
+                data = template[0].data
+                for order, lower, upper in ((3, 1.00, 1.15), (2, 1.15, 1.33),
+                                            (1, 1.43, 1.80), (0, 1.93, 2.40)):
+                    native_wave, native_flux, native_unc = data[order, :3]
+                    wave, flux = trim(native_wave, native_flux, lower, upper)
+                    _, uncertainty = trim(native_wave, native_unc, lower, upper)
+                    segments.append(np.stack((wave, flux, uncertainty)))
+            wavelength, flux, uncertainty = np.concatenate(segments, axis=1)
+            wavelength = wavelength * u.um
+            flux = flux * u.Jy
+            uncertainty = uncertainty * u.Jy
             wf = WaveFlux(template_info, wavelength, flux, uncertainty, model_params={"spt": template_info})
             if wave_range:
                 wf.trim(wave_range[0], wave_range[1])

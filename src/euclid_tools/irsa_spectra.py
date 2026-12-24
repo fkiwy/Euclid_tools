@@ -163,9 +163,11 @@ def discover_spectra(object_id, *, grism=None, client=None):
         raise NotImplementedError("IRSA association metadata has no grism; omit grism for discovery. "
                                   "retrieve_spectra can filter after reading wavelengths")
     _, rows = _associations(object_id, client=client)
-    return Table(rows=[('', r['path'], r['hdu'], '', '', True, r['tileid']) for r in rows],
-                 names=('grism', 'source_path', 'hdu_index', 'linking_parameter', 'linking_id',
-                        'retrieval_supported', 'tile_id'), dtype=(str, str, int, str, str, bool, str))
+    columns = dict(names=('grism', 'source_path', 'hdu_index', 'linking_parameter', 'linking_id',
+                          'retrieval_supported', 'tile_id'),
+                   dtype=(str, str, int, str, str, bool, str))
+    data = [('', r['path'], r['hdu'], '', '', True, r['tileid']) for r in rows]
+    return Table(rows=data, **columns) if data else Table(**columns)
 
 
 def retrieve_spectra(object_id, *, grism=None, product=None, client=None, session=None,

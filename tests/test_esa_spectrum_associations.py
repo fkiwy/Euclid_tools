@@ -120,6 +120,10 @@ def test_negative_ids_and_native_arrays_remain_exact():
 
 
 def test_empty_discovery_and_q1_discovery_contract():
-    assert len(esa.discover_spectra(ID, client=client(association(0)))) == 0
+    empty = esa.discover_spectra(ID, client=client(association(0)))
+    assert len(empty) == 0
+    assert empty.colnames == ['grism', 'source_path', 'hdu_index', 'linking_parameter',
+                             'linking_id', 'retrieval_supported']
+    assert [empty[name].dtype.kind for name in empty.colnames] == list('UUiUUb')
     with pytest.raises(ValueError, match="release='dr1'"):
         get_backend('esa').discover_spectra(ID, release='q1')
