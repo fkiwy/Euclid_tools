@@ -54,6 +54,8 @@ Python package version into agreement with the intended GitHub release tag.
   The original data files, wavelength coverage, flux selections and Burgasser
   and Kesseli loaders are unchanged. Re-evaluate uncertainty-dependent analyses
   using the affected Theissen templates if comparing with older results.
+- Return typed empty tables for ESA CSV metadata and ESA/IRSA spectrum discovery
+  with older Astropy versions, including Astropy 6.1 on Python 3.10.
 - Prior API, integer-mask, spectral-unit, masked plotting and signed-ID fixes
   made after v1.0.0 are included in this release.
 
