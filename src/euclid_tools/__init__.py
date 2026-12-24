@@ -1,6 +1,6 @@
 """Euclid_tools package."""
 
-__version__ = "0.3.1"
+__version__ = "2.0.0"
 
 from euclid_tools.backends import ESABackend, IRSABackend, get_backend, resolve_radius
 

@@ -1,14 +1,17 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "Euclid_tools"
-version = "0.3.1"
+version = "2.0.0"
 description = "Release-aware Euclid catalog queries, spectra, and image cutouts."
 readme = "README.md"
 requires-python = ">=3.10"
-license = {text = "MIT"}
+# The application code is MIT. The distribution also contains third-party
+# data with separate rights; list the licence and notices without asserting an aggregate SPDX expression
+# or sublicensing rights for third-party data.
+license-files = ["LICENSE", "src/flux_comp/templates/NOTICE.txt"]
 authors = [{name = "Frank Kiwy", email = "frank.kiwy@outlook.com"}]
 dependencies = [
     "aiohttp",
@@ -28,6 +31,7 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://github.com/fkiwy/Euclid_tools"
+Changelog = "https://github.com/fkiwy/Euclid_tools/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = ["build", "pytest"]
@@ -43,7 +47,7 @@ include = ["euclid_tools*", "flux_comp*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-flux_comp = ["templates/*/*.fits", "templates/*/*.txt"]
+flux_comp = ["templates/*.txt", "templates/*/*.fits", "templates/*/*.txt", "templates/*/*.csv"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
