@@ -537,9 +537,7 @@ remain alongside `flux_comp` in wheels and source distributions.
 Please cite `Euclid_tools` using the version you actually used. Structured
 software citation metadata is provided in [CITATION.cff](CITATION.cff).
 
-- **v2.0.0:** [GitHub release](https://github.com/fkiwy/Euclid_tools/releases/tag/v2.0.0).
-  Use the version-specific Zenodo DOI when this release has been archived;
-  do not use the v1.0.0 DOI for v2.0.0.
+- **v2.0.0:** [Zenodo archive, DOI 10.5281/zenodo.25598985](https://doi.org/10.5281/zenodo.25598985).
 - **v1.0.0:** [Zenodo archive, DOI 10.5281/zenodo.17846221](https://doi.org/10.5281/zenodo.17846221).
 - **All releases:** [GitHub releases](https://github.com/fkiwy/Euclid_tools/releases).
 
