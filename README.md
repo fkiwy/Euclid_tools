@@ -461,6 +461,29 @@ sed.plot(reference_on_top=False, spec_uncertainty=True, open_plot=False, output_
 ![Comparison2](example_plots/J035909.93-474057.42_vs._Theissen+2022.png)
 ![Comparison3](example_plots/J174556.40+645937.11_vs._Theissen+2022.png)
 
+#### Weighted template fitting
+
+The example uses the default mean-ratio normalization and residual shift.
+To minimize chi-squared using the observed uncertainties, replace the comparison
+call with the following before converting flux units.
+
+```python
+best = sed.compare(spectrum, templates, trim_wave=True,
+                   normalization="weighted", fit_offset=False)
+```
+
+The weighted fit allows a signed scale. Set `fit_offset=True` to fit an
+additive background as well. Reduced chi-squared uses the number of valid
+overlapping samples minus one for scale or two for scale and offset.
+With `normalize=False`, the comparison uses all valid samples as degrees of freedom.
+
+Weighted fits exclude missing, negative and infinite errors. A positive
+`uncertainty_floor` in reference flux units raises smaller nonnegative errors,
+including zero, to that value. If all errors in the overlap are missing,
+the default substitutes 20% of the median absolute observed flux.
+Set `fallback_fraction=None` to disable this assumption. If no template
+has a valid score, `compare` returns `None`.
+
 ## Release and archive guides
 
 - [DR1-Foundation support and scientific limits](docs/DR1_FOUNDATION.md)
