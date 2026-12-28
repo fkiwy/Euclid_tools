@@ -242,7 +242,7 @@ def test_compact_ranking_matches_full_with_band_subsets():
 
 
 def test_batched_monte_carlo_matches_scalar(monkeypatch):
-    from flux_comp import core
+    from flux_comp import uncertainty
 
     ref = spectrum([1, 2, 3], [0.1, 0.3, 0.2])
     templates = [spectrum([1, 3], wave=[0, 2]), spectrum([1, 2.2, 3])]
@@ -251,7 +251,7 @@ def test_batched_monte_carlo_matches_scalar(monkeypatch):
     options = dict(iterations=12, n_jobs=1, random_state=22, normalization="weighted",
                    return_result=True, verbose=False, uncertainty_floor=0.15)
     actual = SED().compare_with_uncertainties(ref, templates, **options)
-    monkeypatch.setattr(core, "_dense_models", lambda *args: None)
+    monkeypatch.setattr(uncertainty, "_dense_models", lambda *args: None)
     expected = SED().compare_with_uncertainties(ref, templates, **options)
     assert actual.template_frequencies == expected.template_frequencies
     assert actual.statistic == expected.statistic

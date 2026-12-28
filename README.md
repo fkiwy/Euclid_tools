@@ -128,7 +128,29 @@ The toolset consists of several scripts and modules:
 - **`src/euclid_tools/image_plotter.py`**: Functions for plotting image cutouts.
 - **`src/euclid_tools/backends.py`**: Backend factory and adapters (`get_backend`)
 - **`src/euclid_tools/shared.py`**: Shared utility functions used across the toolset.
-- **`src/flux_comp/core.py`**: Core functions for spectrum comparison and plotting (SED, WaveFlux)
+- **`src/flux_comp/core.py`** preserves the public imports for spectral analysis.
+
+### Navigating flux_comp
+
+Existing code can keep using `from flux_comp.core import SED, WaveFlux`.
+The same classes are available directly from `flux_comp.sed` and
+`flux_comp.waveflux`. The table shows where to find each implementation
+under `src/flux_comp/`.
+
+| Modules | Responsibility |
+| --- | --- |
+| `sed.py`, `waveflux.py` | Collections and individual spectra or photometric measurements |
+| `fitting.py`, `metrics.py` | Template preparation, fitting, ranking and scoring |
+| `uncertainty.py`, `results.py` | Monte Carlo simulations and structured result types |
+| `plotting.py`, `features.py` | Plots, residual diagnostics and spectral annotations |
+| `photometry.py`, `filters.py`, `uhs.py` | Survey queries, filter metadata and UHS access |
+| `spectra.py`, `conversions.py` | Spectral transformations and unit conversions |
+| `templates.py` | Readers for the FITS libraries in `templates/` |
+
+The public methods remain on `SED` and `WaveFlux`. Private mixins group
+related methods by responsibility. Tests that patch internal helpers should
+patch the module that uses the helper, such as `flux_comp.uncertainty`
+for Monte Carlo sampling.
 
 ### Retrieve an object by ID
 
