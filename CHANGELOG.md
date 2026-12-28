@@ -1,5 +1,43 @@
 # Changelog
 
+## Unreleased
+
+These changes are available on `main` after v2.0.0. See the
+[worked examples](README.md#examples) for fitting and plotting options.
+
+### Added
+
+- `SED.compare()` supports inverse-variance scaling with
+  `normalization="weighted"` and an optional fitted offset. Legacy
+  normalization remains the default.
+- `return_result=True` provides a `FitResult` with the full ranking, fitted
+  parameters, wavelength coverage, omitted bands and winning residuals.
+- `SED.compare_with_uncertainties()` supports reproducible draws, configurable
+  workers, metric selection and optional `MonteCarloResult` summaries with
+  percentile intervals, template frequencies and failed-fit counts.
+- `SED.plot(show_residuals=True)` displays fit diagnostics and highlights
+  excluded samples. Updated all six Q1 spectrum and template comparison plots.
+
+### Changed
+
+- Split `flux_comp` into focused modules while preserving public
+  `flux_comp.core` imports. Consolidated VHS, VIKING and VVV photometry queries.
+- Reuse sorted templates and fixed-grid interpolations during simulations,
+  batch eligible weighted fits and generate band subsets on demand.
+  Set `retain_results=False` to limit retained spectrum pairs while keeping
+  the structured ranking. Added `scripts/benchmark_flux.py`.
+- Refreshed plot styling and isolated Matplotlib settings to each plot.
+
+### Fixed
+
+- Keep perfect matches, reject non-finite scores, restrict scoring to
+  overlapping samples and account for fitted parameters in reduced scores.
+  Uncertainty floors and missing-error fallback fractions are configurable.
+  These corrections can change rankings and scores for existing analyses.
+- Align Monte Carlo winners by wavelength before averaging and exclude
+  failed fits from summaries.
+- Preserve measured fluxes when drawing gaps in spectra.
+
 ## 2.0.0
 
 This major release adds support for **Euclid DR1-Foundation** while retaining Q1

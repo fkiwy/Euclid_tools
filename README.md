@@ -3,10 +3,15 @@
 [![astropy](https://img.shields.io/badge/powered%20by-AstroPy-orange.svg?style=flat)](https://www.astropy.org/)
 
 Python tools for retrieving, visualizing, and comparing spectra and image cutouts
-from **Euclid Q1 and DR1-Foundation** (v2.0.0). The singular retrieval methods default
+from **Euclid Q1 and DR1-Foundation**. The singular retrieval methods default
 to Q1; select DR1 explicitly with `release="dr1"`. Query the MER catalog through ESA or
 IRSA, plot NISP spectra and VIS/Y/J/H images, and compare spectra with bundled
 template libraries.
+
+**Version guide.** This README follows `main`. The [published v2.0.0 release](https://github.com/fkiwy/Euclid_tools/tree/v2.0.0)
+supports Q1 and DR1-Foundation. Install `main` for weighted fitting, structured
+results, expanded Monte Carlo options, residual plots and the new module layout.
+See the [changelog](CHANGELOG.md#unreleased) for changes since v2.0.0.
 
 ## Contents
 
@@ -14,7 +19,13 @@ template libraries.
 - [Quick start](#quick-start)
 - [Functionality overview](#functionality-overview)
 - [API guide](#api-guide)
+  - [Navigating flux_comp](#navigating-flux_comp)
 - [Examples](#examples)
+  - [Weighted template fitting](#weighted-template-fitting)
+  - [Structured fitting results](#structured-fitting-results)
+  - [Fitting large template libraries](#fitting-large-template-libraries)
+  - [Plotting fit residuals](#plotting-fit-residuals)
+  - [Monte Carlo uncertainty estimates](#monte-carlo-uncertainty-estimates)
 - [Release and archive guides](#release-and-archive-guides)
 - [Migration from v1.0.0](#migration-from-v100)
 - [Development](#development)
@@ -24,10 +35,12 @@ template libraries.
 
 ## Installation
 
-Requires **Python 3.10 or newer**. Once the v2.0.0 tag has been published, install that exact version from a terminal:
+Requires **Python 3.10 or newer**. For the examples on this page, clone
+`main`. To reproduce the published release, substitute `--branch v2.0.0`
+for `--branch main` and follow the [v2.0.0 README](https://github.com/fkiwy/Euclid_tools/blob/v2.0.0/README.md).
 
 ```bash
-git clone --branch v2.0.0 https://github.com/fkiwy/Euclid_tools.git
+git clone --branch main https://github.com/fkiwy/Euclid_tools.git
 cd Euclid_tools
 python -m venv .venv
 ```
@@ -106,7 +119,10 @@ calibration are inferred. See [release support](docs/DR1_FOUNDATION.md).
     - Mask unreliable flux or error values.
     - Match Euclid spectra to template libraries (e.g., Burgasser+2017, Theissen+2022).
     - Automatically evaluate fits using reduced χ² or other metrics.
-    - Generate labeled and customizable comparison plots.
+    - Fit a scale and optional offset with inverse-variance weights.
+    - Inspect ranked templates, residuals and uncertainty bands.
+    - Estimate parameter intervals and selection frequencies with seeded Monte Carlo draws.
+    - Reuse interpolated templates across draws and optionally retain only the top fitted spectra.
 
 ## API guide
 
@@ -279,20 +295,17 @@ H).
 
 ### 5. Plotting spectra (`SED.plot()`)
 
-Plotting of spectra is provided by the `flux_comp` package. The toolkit uses `flux_comp.core.SED` and
-`flux_comp.core.WaveFlux` to build, convert, and render spectral plots. This approach centralizes comparison and
-visualization logic in `flux_comp` rather than a separate local plotting helper.
+Create a `WaveFlux` from wavelength, flux and optional uncertainty quantities.
+Use `sed.add(waveflux)` for a single spectrum or `sed.compare(...)` to add
+the reference and its best matches. Call `sed.to_flux_lambda()` after fitting
+to convert the stored spectra from Jy to flux per unit wavelength.
 
-#### Typical workflow:
-
-- Build a WaveFlux object: WaveFlux (label, wavelength, flux, uncertainty)
-- Create an SED and add the spectrum: sed = SED (name); sed.add (waveflux)
-- Convert units if needed: sed.to_flux_lambda ()
-- Plot using sed.plot (...), with options such as spec_uncertainty and plot_format
-
-#### Output:
-
-- A saved plot (format controlled by `plot_format`) and optionally an open viewer when supported.
+`sed.plot()` writes a PNG to the system temporary directory by default.
+Set `plot_format="pdf"` for PDF, `output_dir="."` for the working directory
+and `open_plot=False` for headless use. Use `spec_uncertainty=True` for
+spectral uncertainty bands or `phot_uncertainty=True` for photometric error
+bars. After a successful comparison, `show_residuals=True` adds a
+[diagnostic panel](#plotting-fit-residuals) for the winning fit.
 
 ### 6. `plot_images()`
 
@@ -318,16 +331,16 @@ images can be combined into RGB composites.
 
 ### 7. Comparing spectra to templates (`SED.compare()`)
 
-To compare an observed spectrum to a template, the `flux_comp` package is used. The script leverages the `SED` and
-`WaveFlux` classes for the comparison, employing metrics such as reduced chi-squared.
+`sed.compare(spectrum, templates)` scores each template on the overlapping
+wavelengths. The defaults are reduced chi-squared and legacy normalization.
+Use `normalization="weighted"` for an inverse-variance fit or `normalize=False`
+to compare absolute fluxes. The method minimizes the score except for cosine
+similarity, where the highest value wins.
 
-#### Key steps:
-
-1. Retrieve the catalog object based on RA, Dec.
-2. Retrieve the spectrum for the object.
-3. Retrieve template (s) for comparison (e.g., from "Theissen+2022").
-4. Compare the spectrum to the templates using the reduced chi-squared metric.
-5. Plot the comparison.
+The default return is the best `WaveFlux`, or `None` if no fit is valid.
+Set `number_of_matches` to control how many templates appear in the plot.
+Use `return_result=True` for [ranked diagnostics](#structured-fitting-results)
+or `compare_with_uncertainties()` to [repeat the fit with noise](#monte-carlo-uncertainty-estimates).
 
 ## Examples
 
@@ -345,50 +358,44 @@ output directories to keep plots from different releases. DR1 defaults to AB
 photometry and no quality-mask filtering is imposed by these retrieval examples.
 
 The smaller snippets below deliberately illustrate the library's **Q1 default**.
-They are separate from the runnable scripts' DR1 configuration. Bundled plots
-illustrate earlier retrievals and do not establish Q1/DR1 calibration equivalence.
+The spectrum plots use ESA Q1 red-grism observations. Examples 1 and 3
+use the first target below. Substitute the corresponding ID and name to
+reproduce either of the other targets. The image cutouts are separate
+illustrations. These plots do not establish Q1/DR1 calibration equivalence.
+
+| Q1 MER object ID | Object name | Best Theissen+2022 match in Example 3 |
+| --- | --- | --- |
+| `-581332495491830038` | `J035231.98-491058.81` | T7 |
+| `-597913643476826162` | `J035909.93-474057.42` | T5 |
+| `2664850113649936423` | `J174556.40+645937.11` | T5 |
 
 ### Example 1: Retrieving and Plotting a Spectrum
 
-This example demonstrates how to retrieve a spectrum for an object and plot it using `flux_comp` (SED/WaveFlux).
-The full example code can be found in `esa_tools_example.py`.
+Trim the noisy edges to approximately 1.21–1.89 µm and save a PNG with
+the observed uncertainty band. The standalone plots use the unfiltered data.
 
 ```python
 from euclid_tools.backends import get_backend
 from flux_comp.core import SED, WaveFlux
 
-# Define object coordinates
-# ra, dec = 58.1332495, -49.1830038
-# ra, dec = 59.7913643, -47.6826163
-ra, dec = 266.4850113, 64.9936424
+object_id = "-581332495491830038"
+name = "J035231.98-491058.81"
+data = get_backend("esa").retrieve_spectrum(object_id, release="q1")
+if data is None:
+    raise RuntimeError("No spectrum is available for this object.")
 
-# Search radius (arcsec)
-search_radius = 5
-
-# Use backend factory and perform search
-backend = get_backend('esa')
-results = backend.retrieve_objects(ra, dec, search_radius=search_radius)
-
-if results is not None and len(results) > 0:
-    result = results[0]
-    object_id = str(result["object_id"])
-
-    # Retrieve spectrum data
-    spectrum_data = backend.retrieve_spectrum(object_id)
-
-    if spectrum_data is None:
-        raise RuntimeError("No spectrum is available for this object.")
-
-    # Build a WaveFlux and SED and plot
-    wf = WaveFlux(label="Spectrum", wavelength=spectrum_data["WAVELENGTH"], flux=spectrum_data["FLUX"],
-                  uncertainty=spectrum_data["ERROR"])
-    sed = SED("Object")
-    sed.add(wf)
-    sed.to_flux_lambda()
-    sed.plot(spec_uncertainty=True, plot_format="pdf", open_plot=False, output_dir=".")
-else:
-    print("No object found for the given coordinates and radius.")
+wf = WaveFlux("Euclid Q1", data["WAVELENGTH"], data["FLUX"], data["ERROR"])
+wf.trim(1.21, 1.89)
+sed = SED(name)
+sed.add(wf)
+sed.to_flux_lambda()
+sed.plot(spec_uncertainty=True, show_grid=True, line_width=0.85,
+         legend_location="upper right", plot_format="png",
+         open_plot=False, output_dir=".")
 ```
+
+The example writes `J035231.98-491058.81.png`. The repository adds
+`_spectrum` to the filename to distinguish it from the image cutouts.
 
 ![Spectrum1](example_plots/J035231.98-491058.81_spectrum.png)
 ![Spectrum2](example_plots/J035909.93-474057.42_spectrum.png)
@@ -438,24 +445,20 @@ plot_images(ra, dec, images, cutout_size, plot_format="pdf", open_plot=False, ou
 
 ### Example 3: Compare Spectrum to Template Using `flux_comp`
 
-This example demonstrates how to use the Euclid tools to retrieve a spectrum for a given object
-and compare it to predefined templates using the `flux_comp` tool. The full example code can be found in
-`compare_spectrum_example.py`.
+Use the same Q1 target with the filter and template smoothing from
+[compare_spectrum_example.py](compare_spectrum_example.py). This version
+adds residuals and saves the figure without launching an external viewer.
+The Q1 mask is illustrative. Check flag meanings before using it for science.
 
 ```python
 from flux_comp.core import SED, WaveFlux, TemplateProvider
 from euclid_tools.backends import get_backend
 from euclid_tools.shared import remove_bad_values
 
-# use backend factory
-backend = get_backend('esa')
+object_id = "-581332495491830038"
+name = "J035231.98-491058.81"
+data = get_backend("esa").retrieve_spectrum(object_id, release="q1")
 
-# Find an object and retrieve its spectrum.
-objects = backend.retrieve_objects(266.4850113, 64.9936424, search_radius=5)
-if objects is None or len(objects) == 0:
-    raise RuntimeError("No objects found in this search region.")
-object_id = str(objects[0]["object_id"])
-data = backend.retrieve_spectrum(object_id)
 if data is None:
     raise RuntimeError("No spectrum is available for this object.")
 
@@ -467,17 +470,21 @@ template_name = "Theissen+2022"
 provider = TemplateProvider()
 templates = provider.get_Theissen_2022_templates(smooth_window=10)
 
-# Create a WaveFlux object
-spectrum = WaveFlux(
-    label="Spectrum", wavelength=data["WAVELENGTH"], flux=data["FLUX"], uncertainty=data["ERROR"]
-)
+spectrum = WaveFlux("Euclid Q1", data["WAVELENGTH"], data["FLUX"], data["ERROR"])
+sed = SED(name + " vs. " + template_name)
+best = sed.compare(spectrum, templates, trim_wave=True, metric="reduced-chi2")
+if best is None:
+    raise RuntimeError("No template produced a valid score.")
 
-# Compare the spectrum to the templates
-sed = SED("Object vs. " + template_name)
-sed.compare(spectrum, templates, trim_wave=True, metric="reduced-chi2")
 sed.to_flux_lambda()
-sed.plot(reference_on_top=False, spec_uncertainty=True, open_plot=False, output_dir=".")
+sed.plot(reference_on_top=False, spec_uncertainty=True, show_residuals=True,
+         show_grid=True, line_width=0.85, legend_location="upper right",
+         plot_format="png", open_plot=False, output_dir=".")
 ```
+
+The examples below reuse `spectrum` and `templates` from this block.
+Use a fresh `SED` for each fit so earlier curves and unit conversions
+do not carry over.
 
 ![Comparison1](example_plots/J035231.98-491058.81_vs._Theissen+2022.png)
 ![Comparison2](example_plots/J035909.93-474057.42_vs._Theissen+2022.png)
@@ -538,6 +545,7 @@ valid fit. To keep only the best few pairs while ranking the entire library,
 use the following options.
 
 ```python
+sed = SED()
 result = sed.compare(spectrum, templates, number_of_matches=3,
                      return_result=True, retain_results=False)
 ```
@@ -650,8 +658,7 @@ wavelength, flux and uncertainty refer to the same original-order pixels.
 
 ## Development
 
-For development, clone the repository without `--branch v2.0.0` to follow its
-default branch.
+Use the `main` checkout from [Installation](#installation).
 
 From the repository root, with your virtual environment activated:
 
@@ -661,11 +668,16 @@ python -m pytest
 python -m build
 ```
 
-The editable installation uses your working source files directly. The test suite
-checks the backend API, object-ID queries with mocked archive responses, and
-import compatibility; it does not establish live archive availability. The build
-command creates a wheel and source distribution in `dist/`, including spectral
-templates.
+The editable installation uses your working source files directly. The tests
+cover archive APIs with mocked responses, import compatibility, synthetic
+fit recovery, masked samples, seeded serial and parallel simulations, and
+plot rendering. They do not establish live archive availability.
+The build creates a wheel and source distribution in `dist/`, including
+the bundled templates.
+
+Run `python scripts/benchmark_flux.py` after installing the checkout to
+[benchmark fitting](#fitting-large-template-libraries). Compare the winner
+and score as well as elapsed time on the same machine.
 
 Existing imports such as `from euclid_tools.backends import get_backend`,
 `from euclid_tools import esa_tools`, and `from flux_comp.core import SED` keep
@@ -696,6 +708,8 @@ remain alongside `flux_comp` in wheels and source distributions.
 
 Please cite `Euclid_tools` using the version you actually used. Structured
 software citation metadata is provided in [CITATION.cff](CITATION.cff).
+For work using unreleased changes on `main`, also record the commit from
+`git rev-parse HEAD`. Package metadata still reports 2.0.0.
 
 - **v2.0.0:** [Zenodo archive, DOI 10.5281/zenodo.25598985](https://doi.org/10.5281/zenodo.25598985).
 - **v1.0.0:** [Zenodo archive, DOI 10.5281/zenodo.17846221](https://doi.org/10.5281/zenodo.17846221).
