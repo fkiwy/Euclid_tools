@@ -16,6 +16,26 @@ calibration preservation, provenance/FITS round trips, Q1 compatibility, import
 paths and file-based plotting. They use offline fixtures and mocked transports;
 a passing suite does not establish current archive access or survey calibration.
 
+## Release package validation
+
+From the repository root, build both distributions into an empty `dist/`
+directory and check their contents (the artifact checker uses Python 3.11+):
+
+```sh
+python -m build
+python scripts/check_release_artifacts.py dist
+```
+
+The checker compares all 372 bundled FITS templates, data notices and package
+code to the checkout; source distributions also include the complete test,
+example, documentation and validation inputs. Check the source distribution
+by extracting it into a separate directory and running `python -m pytest tests -q`
+with dependencies installed. Install the wheel and test the public imports
+from a directory outside the checkout. The CI workflow runs the test suite on
+Python 3.10 and 3.12, checks both built artifacts, and validates `CITATION.cff`.
+The v2.0.0 tests also compare every Theissen+2022 template's wavelength, flux and
+uncertainty against independently indexed original FITS samples.
+
 ## Recorded archive checks
 
 The records below are dated response snapshots. Their timestamps, sample sizes,

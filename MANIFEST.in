@@ -1,5 +1,9 @@
-include LICENSE
-recursive-include src/flux_comp/templates *.fits *.txt
+include LICENSE CITATION.cff CHANGELOG.md
+recursive-include src/flux_comp/templates *.fits *.txt *.csv
 recursive-include tests *.py
+recursive-include tests/data *.csv *.ecsv *.txt *.vot
+recursive-include docs *.md *.csv *.json
+recursive-include scripts *.py
+recursive-include example_plots *.png
 include euclid_tools/__init__.py flux_comp/__init__.py
 include *_example.py

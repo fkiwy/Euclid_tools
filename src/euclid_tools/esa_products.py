@@ -75,8 +75,9 @@ def _query(query, *, client=None, session=None, timeout=120):
         if not reader.fieldnames or len(reader.fieldnames) < 2:
             raise ValueError('ESA metadata query returned no CSV header')
         records = list(reader)
-        result = Table(rows=[[r[k] for k in reader.fieldnames] for r in records],
-                       names=reader.fieldnames, dtype=[str]*len(reader.fieldnames))
+        columns = dict(names=reader.fieldnames, dtype=[str]*len(reader.fieldnames))
+        result = (Table(rows=[[r[k] for k in reader.fieldnames] for r in records], **columns)
+                  if records else Table(**columns))
     if len(result) > MAX_ROWS:
         raise ValueError('ESA metadata limit reached; refine the product selection')
     return result
@@ -236,9 +237,11 @@ def discover_spectra(object_id, *, grism=None, client=None, session=None, timeou
     distinguishes that parent from the other same-grism associations.
     """
     _, rows = _spectrum_associations(object_id, grism=grism, client=client, session=session, timeout=timeout)
-    return Table(rows=[(r['grism'], r['path'], r['hdu'], r['link'], r['identity'], bool(r['link'])) for r in rows],
-                 names=('grism', 'source_path', 'hdu_index', 'linking_parameter', 'linking_id', 'retrieval_supported'),
-                 dtype=(str, str, int, str, str, bool))
+    columns = dict(names=('grism', 'source_path', 'hdu_index', 'linking_parameter',
+                          'linking_id', 'retrieval_supported'),
+                   dtype=(str, str, int, str, str, bool))
+    data = [(r['grism'], r['path'], r['hdu'], r['link'], r['identity'], bool(r['link'])) for r in rows]
+    return Table(rows=data, **columns) if data else Table(**columns)
 
 
 def _select_spectra(object_id, *, grism, product, client, session, timeout):

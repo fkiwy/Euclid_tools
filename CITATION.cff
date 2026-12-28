@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+message: "If you use Euclid_tools, please cite this software version and the original data sources used in your analysis."
+title: Euclid_tools
+type: software
+version: 2.0.0
+authors:
+  - family-names: Kiwy
+    given-names: Frank
+    affiliation: "Backyard Worlds: Planet 9"
+    orcid: "https://orcid.org/0000-0001-8662-1622"
+abstract: >-
+  Python tools for retrieving Euclid Q1 and DR1-Foundation MER catalog
+  photometry, NISP spectra, and image cutouts through the ESA and IRSA
+  archives, and for visualizing and comparing spectra with reference templates.
+  The MIT licence covers the software code; bundled third-party template
+  data have separate provenance and rights notices.
+license: MIT
+repository-code: "https://github.com/fkiwy/Euclid_tools"
+keywords:
+  - Euclid
+  - astronomy
+  - spectroscopy
+  - photometry
+  - brown dwarfs
+  - Python

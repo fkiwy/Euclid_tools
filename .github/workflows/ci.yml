@@ -1,0 +1,76 @@
+name: Tests and packaging
+
+'on':
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.10', '3.12']
+    env:
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: python -m pip install -e ".[dev]"
+      - run: python -m pytest tests -q
+
+  package:
+    runs-on: ubuntu-latest
+    env:
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e ".[dev]"
+      - run: python -m build
+      - run: python scripts/check_release_artifacts.py dist
+      - name: Validate citation metadata
+        run: |
+          python -m venv "$RUNNER_TEMP/citation-venv"
+          "$RUNNER_TEMP/citation-venv/bin/python" -m pip install cffconvert
+          "$RUNNER_TEMP/citation-venv/bin/cffconvert" --validate
+      - name: Test source distribution
+        run: |
+          mkdir "$RUNNER_TEMP/euclid-sdist"
+          tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP/euclid-sdist"
+          cd "$RUNNER_TEMP/euclid-sdist"/euclid_tools-*
+          python -m pytest tests -q
+          python -m pip install --no-deps --force-reinstall .
+          cd "$RUNNER_TEMP"
+          python -I -c 'import importlib.metadata as m; import euclid_tools as e; assert e.__version__ == m.version("Euclid_tools")'
+      - name: Test installed wheel (outside checkout)
+        run: |
+          python -m pip install --no-deps --force-reinstall dist/*.whl
+          cd "$RUNNER_TEMP"
+          python -I - <<'PY'
+          import importlib.metadata
+          from importlib.resources import files
+          from euclid_tools import __version__, get_backend
+          from flux_comp.core import TemplateProvider
+          assert __version__ == importlib.metadata.version("Euclid_tools")
+          assert get_backend("esa") is not None and get_backend("irsa") is not None
+          provider = TemplateProvider()
+          assert len(provider.get_Theissen_2022_templates(print_template_info=False)) == 18
+          assert len(provider.get_Burgasser_2017_templates(print_template_info=False)) == 30
+          assert len(provider.get_Kesseli_2017_templates(spt="A0", print_template_info=False)) > 0
+          assert (files("flux_comp") / "templates" / "NOTICE.txt").is_file()
+          PY

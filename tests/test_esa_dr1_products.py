@@ -136,6 +136,15 @@ def test_real_csv_transport_preserves_integer_precision_and_rejects_xml():
         esa._query('unused',session=Session(b'<VOTABLE>query error</VOTABLE>'))
 
 
+def test_empty_csv_transport_returns_typed_table():
+    body = b'source_id,file_path,file_name,hdu_index,lambda_range,sourcepatch_id\n'
+    result = esa._query('unused', session=Session(body))
+    assert len(result) == 0
+    assert result.colnames == body.decode().strip().split(',')
+    assert all(result[name].dtype.kind == 'U' for name in result.colnames)
+    assert esa.retrieve_spectrum(ID, session=Session(body)) is None
+
+
 def test_cutout_preserves_pixels_wcs_calibration_and_processing_identity():
     c=client(mosaic());s=Session(image_body())
     result=get_backend('esa').retrieve_cutout(273.18378579,64.37054921,radius=1,cutout_size=3,
