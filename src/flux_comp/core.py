@@ -103,6 +103,50 @@ class Bucket:
         self.x = x
 
 
+def _values(column):
+    return np.ma.asarray(column, dtype=float).filled(np.nan)
+
+
+def _validate_errors(uncertainty_floor, fallback_fraction):
+    if not np.isfinite(uncertainty_floor) or uncertainty_floor < 0:
+        raise ValueError("uncertainty_floor must be finite and nonnegative")
+    if fallback_fraction is not None and (not np.isfinite(fallback_fraction) or fallback_fraction <= 0):
+        raise ValueError("fallback_fraction must be positive and finite or None")
+
+
+def _samples(observed, errors, model, metric, weighted, floor, fallback):
+    """Use identical samples for fitting and scoring, without changing input columns."""
+    observed, errors, model = map(_values, (observed, errors, model))
+    valid = np.isfinite(observed) & np.isfinite(model)
+    if weighted or metric in ("reduced-chi2", "student-t", "mahalanobis-distance"):
+        if valid.any() and np.isnan(errors).all() and fallback is not None:
+            errors = np.full_like(observed, fallback * np.median(np.abs(observed[valid])))
+        errors = np.where(errors >= 0, np.maximum(errors, floor), np.nan)
+        valid &= np.isfinite(errors) & (errors > 0)
+    return observed[valid], errors[valid], model[valid]
+
+
+def _fit_scale(y, sigma, x, method, fit_offset):
+    """Return scale and intercept, or None for an unidentifiable fit."""
+    if method == "legacy":
+        if x.mean() == 0:
+            return None
+        scale = abs(y.mean() / x.mean())
+        return scale, np.mean(y - scale * x)
+
+    # Relative weights avoid overflow for very small absolute flux errors.
+    weights = (sigma.min() / sigma) ** 2
+    x0 = np.average(x, weights=weights) if fit_offset else 0.0
+    y0 = np.average(y, weights=weights) if fit_offset else 0.0
+    if fit_offset and np.ptp(x) == 0:
+        return None
+    denominator = np.sum(weights * (x - x0) ** 2)
+    if denominator == 0:
+        return None
+    scale = np.sum(weights * (x - x0) * (y - y0)) / denominator
+    return scale, y0 - scale * x0
+
+
 class SED:
 
     def __init__(self, target_name=None):
@@ -272,7 +316,8 @@ class SED:
         return self.compare(reference, templates, number_of_bands_to_omit=number_of_bands_to_omit, trim_wave=trim_wave)
 
     def compare(self, reference, templates, number_of_matches=1, number_of_bands_to_omit=0, metric="reduced-chi2", trim_wave=False, verbose=False, plot=False, print_observed_photometry=False, print_template_photometry=False,
-                add_stat_to_template_label=False, normalize=True):
+                add_stat_to_template_label=False, normalize=True, *, normalization="legacy",
+                fit_offset=False, uncertainty_floor=0.0, fallback_fraction=0.2):
         """
         Compares the flux data of a reference object (WaveFlux) with a list of template objects (WaveFlux)
         using a specified comparison metric. The method computes a statistic (e.g., reduced-chi2, delta, or chi2)
@@ -325,7 +370,18 @@ class SED:
             If True, appends the comparison statistic to the label of each template.
 
         normalize : bool, optional, default=True
-            If True, normalizes the template flux to match the reference flux.
+            If False, score the unmodified template.
+        normalization : {"legacy", "weighted"}
+            Use the traditional mean ratio and mean residual shift, or fit a
+            least-squares scale using inverse reference variance.
+        fit_offset : bool
+            Fit a free intercept alongside the weighted scale.
+        uncertainty_floor : float
+            Minimum nonnegative reference error in flux units. Zero errors
+            are excluded unless the floor is positive.
+        fallback_fraction : float or None
+            When all errors are missing, use this fraction of the median
+            absolute observed flux. None disables the fallback.
 
         Returns:
         --------
@@ -339,6 +395,15 @@ class SED:
         - The statistic is computed based on the specified metric, and the results are sorted to find the best matches.
         - The comparison includes an option to omit bands, normalize flux, trim the wavelength range, and print relevant information.
         """
+        self.results = []
+        if normalization not in ("legacy", "weighted"):
+            raise ValueError("normalization must be 'legacy' or 'weighted'")
+        weighted = normalize and normalization == "weighted"
+        if fit_offset and not weighted:
+            raise ValueError("fit_offset requires weighted normalization")
+        _validate_errors(uncertainty_floor, fallback_fraction)
+        # The legacy shift is determined by the same means as its scale.
+        n_params = int(normalize) + int(fit_offset)
         if verbose:
             print("Comparing observed flux with templates ...")
 
@@ -373,7 +438,6 @@ class SED:
                 wf.connect_markers = reference.connect_markers
                 references.append(wf)
         else:
-            reference.reference = True
             references.append(reference)
 
         results = []
@@ -386,7 +450,7 @@ class SED:
                 reference.label = reference0.label
                 reference.used_bands = reference0.used_bands
                 reference.used_photometry = reference0.used_photometry
-                reference.reference = reference0.reference
+                reference.reference = True
                 reference.photometry = reference0.photometry
                 reference.connect_markers = reference0.connect_markers
 
@@ -412,40 +476,38 @@ class SED:
                 data.sort("Wavelength")
                 tpl_wavelength = data["Wavelength"]
 
-                if trim_wave:
-                    # Trim the reference and template based on the determined wavelength range
-                    min_wave, max_wave = determine_overlapping_wavelength_range(ref_wavelength, tpl_wavelength)
-                    reference.trim(min_wave, max_wave)
-                    template.trim(min_wave, max_wave)
-
-                # Normalize the template flux to the reference flux
+                rw, tw = _values(ref_wavelength), _values(tpl_wavelength)
+                finite = np.isfinite(tw)
+                tw = tw[finite]
+                if not tw.size:
+                    continue
+                overlap = np.isfinite(rw) & (rw >= tw[0]) & (rw <= tw[-1])
+                if not overlap.any():
+                    continue
+                model = np.interp(rw[overlap], tw, _values(data["Flux"])[finite])
+                y, sigma, x = _samples(
+                    reference.data["Flux"][overlap], reference.data["Uncertainty"][overlap],
+                    model, metric, weighted, uncertainty_floor, fallback_fraction)
+                if not y.size:
+                    continue
                 if normalize:
-                    template.normalize(reference)
-                    template.shift(reference)
+                    fit = _fit_scale(y, sigma, x, normalization, fit_offset)
+                    if fit is None:
+                        continue
+                    scale, offset = fit
+                    x = scale * x + offset
+                    data["Flux"] = scale * data["Flux"].astype(float) + offset
+                    data["Uncertainty"] = abs(scale) * data["Uncertainty"].astype(float)
 
-                # Extract the reference data
-                data = reference.data
-                ref_wavelength = data["Wavelength"]
-                ref_flux = data["Flux"]
-                ref_uncertainty = data["Uncertainty"]
-
-                # Extract the template data
-                data = template.data
-                tpl_wavelength = data["Wavelength"]
-                tpl_flux = data["Flux"]
-
-                # Trim reference and template data to their overlapping wavelength range
-                min_wave, max_wave = determine_overlapping_wavelength_range(tpl_wavelength, ref_wavelength)
-                tpl_wavelength, tpl_flux = trim(tpl_wavelength, tpl_flux, min_wave, max_wave)
-                _, ref_flux = trim(ref_wavelength, ref_flux, min_wave, max_wave)
-                ref_wavelength, ref_uncertainty = trim(ref_wavelength, ref_uncertainty, min_wave, max_wave)
-
-                # Interpolate the template flux onto the same wavelength grid as that of the reference
-                tpl_flux = np.interp(ref_wavelength, tpl_wavelength, tpl_flux)
-
-                # Compare the reference flux to the template flux
-                statistic = self.compare_fluxes(ref_flux, ref_uncertainty, tpl_flux, metric)
-
+                statistic = self._score(y, sigma, x, metric, n_params)
+                if not np.isfinite(statistic):
+                    continue
+                if trim_wave:
+                    reference.data = reference.data[overlap]
+                    # Retain the bracketing points used by linear interpolation.
+                    lo = tw.searchsorted(rw[overlap][0], side="right") - 1
+                    hi = tw.searchsorted(rw[overlap][-1]) + 1
+                    template.data = data[finite][lo:hi]
                 results.append([statistic, reference, template])
 
                 if verbose:
@@ -457,8 +519,6 @@ class SED:
         number_of_results = 0
         for result in results:
             statistic = result[0]
-            if np.isnan(statistic) or statistic == 0:
-                continue
             if number_of_results == 0:
                 reference = result[1]
                 self.add(reference)
@@ -504,7 +564,7 @@ class SED:
             if number_of_results == number_of_matches:
                 break
 
-        if plot:
+        if plot and best_match is not None:
             self.plot()
 
         return best_match
@@ -514,53 +574,27 @@ class SED:
         m, e = s.split("e")
         return r"{m:s}$\times 10^{{{e:d}}}$".format(m=m, e=int(e))
 
-    def compare_fluxes(self, ref_flux, ref_uncertainty, tpl_flux, metric):
-        # Reduced Chi-squared metric
+    def compare_fluxes(self, ref_flux, ref_uncertainty, tpl_flux, metric, *, n_params=1,
+                       uncertainty_floor=0.0, fallback_fraction=0.2):
+        """Score aligned arrays. The default assumes one fitted scale parameter."""
+        _validate_errors(uncertainty_floor, fallback_fraction)
+        if not isinstance(n_params, (int, np.integer)) or n_params < 0:
+            raise ValueError("n_params must be a nonnegative integer")
+        samples = _samples(ref_flux, ref_uncertainty, tpl_flux, metric, False,
+                           uncertainty_floor, fallback_fraction)
+        return self._score(*samples, metric, n_params)
+
+    def _score(self, ref_flux, ref_uncertainty, tpl_flux, metric, n_params):
+        dof = len(ref_flux) - n_params
+        if not len(ref_flux) or (metric in ("reduced-chi2", "student-t") and dof <= 0):
+            return np.nan
         if metric == "reduced-chi2":
-            if np.isnan(ref_uncertainty).all():
-                ref_uncertainty[:] = (np.nanmedian(ref_flux) * 0.2)  # Default uncertainty if missing
-            dof = np.count_nonzero(~np.isnan(ref_flux)) - 1
-            return np.sum((ref_flux - tpl_flux) ** 2 / ref_uncertainty ** 2) / dof
+            return np.sum(((ref_flux - tpl_flux) / ref_uncertainty) ** 2) / dof
 
-        # Student-t likelihood
         elif metric == "student-t":
-            """
-            # For SED fitting:
-            systematic_fraction = 0.02  # 2%
-            student_t_nu = 5
-            
-            # For very heterogeneous photometry:
-            systematic_fraction = 0.05
-            student_t_nu = 3
-            """
-
-            systematic_fraction = 0.02
-            student_t_nu = 5.0
-
-            # Add systematic uncertainty floor
-            effective_uncertainty = np.sqrt(
-                ref_uncertainty ** 2 +
-                (systematic_fraction * np.abs(ref_flux)) ** 2
-            )
-
-            # Residuals
-            residual = ref_flux - tpl_flux
-
-            r2 = (residual / effective_uncertainty) ** 2
-
-            # Robust negative log-likelihood
-            neg2logL = np.sum(
-                (student_t_nu + 1.0)
-                * np.log1p(r2 / student_t_nu)
-            )
-
-            # Normalize similarly to reduced chi2
-            dof = len(ref_flux) - 1
-
-            if dof <= 0:
-                return np.nan
-
-            return neg2logL / dof
+            effective = np.hypot(ref_uncertainty, 0.02 * ref_flux)
+            residual = (ref_flux - tpl_flux) / effective
+            return np.sum(6 * np.log1p(residual ** 2 / 5)) / dof
 
         # Cosine Similarity metric
         elif metric == "cosine-similarity":
@@ -568,10 +602,7 @@ class SED:
 
         # Mahalanobis Distance metric
         elif metric == "mahalanobis-distance":
-            ivar = 1.0 / (ref_uncertainty ** 2)
-            diff = ref_flux - tpl_flux
-            d_squared = np.sum((diff ** 2) * ivar)
-            return np.sqrt(d_squared)
+            return np.linalg.norm((ref_flux - tpl_flux) / ref_uncertainty)
 
         # Euclidean Distance metric
         elif metric == "euclidean-distance":
@@ -584,7 +615,10 @@ class SED:
         # Root Mean Squared Error metric (normalize by range)
         elif metric == "root-mean-squared-error":
             rmse = np.sqrt(np.nanmean((ref_flux - tpl_flux) ** 2))
-            return rmse / (np.nanmax(ref_flux) - np.nanmin(ref_flux))
+            span = np.ptp(ref_flux)
+            if span == 0:
+                return 0.0 if rmse == 0 else np.nan
+            return rmse / span
 
         # If an unsupported metric is provided, raise an error
         else:
@@ -605,7 +639,7 @@ class SED:
         number_of_bands = len(data)
         for i in range(1, number_of_bands_to_omit + 1, 1):
             for combination in itertools.combinations(range(number_of_bands), number_of_bands - i):
-                combined_data = np.array(data)[list(combination)]
+                combined_data = np.asanyarray(data)[list(combination)]
                 all_combinations.append(combined_data)
         return all_combinations
 
