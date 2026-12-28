@@ -8,8 +8,10 @@ import re
 import subprocess
 import sys
 import tempfile
-import time
 import warnings
+from collections import Counter
+from copy import deepcopy
+from functools import partial
 from dataclasses import dataclass, field
 from io import BytesIO
 from os.path import isfile, join
@@ -28,7 +30,6 @@ from astroquery.sdss import SDSS
 from astroquery.ukidss import Ukidss
 from astroquery.vizier import Vizier
 from astroquery.vsa import Vsa
-from matplotlib.ticker import FormatStrFormatter, ScalarFormatter
 from scipy.interpolate import PchipInterpolator
 from scipy.optimize import curve_fit
 
@@ -115,14 +116,18 @@ def _validate_errors(uncertainty_floor, fallback_fraction):
         raise ValueError("fallback_fraction must be positive and finite or None")
 
 
+def _effective_errors(observed, errors, valid, floor, fallback):
+    if valid.any() and np.isnan(errors).all() and fallback is not None:
+        errors = np.full_like(observed, fallback * np.median(np.abs(observed[valid])))
+    return np.where(errors >= 0, np.maximum(errors, floor), np.nan)
+
+
 def _samples(observed, errors, model, metric, weighted, floor, fallback):
     """Use identical samples for fitting and scoring, without changing input columns."""
     observed, errors, model = map(_values, (observed, errors, model))
     valid = np.isfinite(observed) & np.isfinite(model)
     if weighted or metric in ("reduced-chi2", "student-t", "mahalanobis-distance"):
-        if valid.any() and np.isnan(errors).all() and fallback is not None:
-            errors = np.full_like(observed, fallback * np.median(np.abs(observed[valid])))
-        errors = np.where(errors >= 0, np.maximum(errors, floor), np.nan)
+        errors = _effective_errors(observed, errors, valid, floor, fallback)
         valid &= np.isfinite(errors) & (errors > 0)
     return observed[valid], errors[valid], model[valid], valid
 
@@ -197,6 +202,113 @@ class FitResult:
         return self.ranking[0].omitted_bands
 
 
+@dataclass(frozen=True)
+class DistributionSummary:
+    """Population moments and central percentile interval across successful fits."""
+
+    mean: float
+    std: float
+    median: float
+    lower: float
+    upper: float
+
+
+@dataclass(frozen=True)
+class MonteCarloResult:
+    """Selection frequencies are grouped by label and conditional on success."""
+
+    template: "WaveFlux | None"
+    successful_iterations: int
+    failed_iterations: int
+    confidence_level: float
+    template_frequencies: dict[str, float]
+    parameters: dict[str, DistributionSummary]
+    statistic: DistributionSummary | None
+
+
+def _distribution(values, confidence):
+    tail = (1 - confidence) / 2
+    lower, median, upper = np.quantile(values, [tail, 0.5, 1 - tail])
+    return DistributionSummary(np.mean(values), np.std(values), median, lower, upper)
+
+
+def _simulate(seed, reference, templates, options):
+    """Use a separate SED and random stream for each draw, independent of scheduling."""
+    sample = deepcopy(reference)
+    flux = _values(sample.data["Flux"])
+    errors = _values(sample.data["Uncertainty"])
+    sample.data["Flux"] = np.random.default_rng(seed).normal(flux, errors)
+    return SED().compare(sample, templates, **options)
+
+
+def _mean_template(matches):
+    """Align heterogeneous template grids without extrapolating beyond coverage."""
+    grids = [_values(m.data["Wavelength"]) for m in matches]
+    fluxes = [_values(m.data["Flux"]) for m in matches]
+    grid = grids[0]
+    if any(not np.array_equal(grid, other) for other in grids[1:]):
+        grid = np.unique(np.concatenate(grids))
+        grid = grid[np.isfinite(grid)]
+        fluxes = [np.interp(grid, w[np.isfinite(w)], f[np.isfinite(w)],
+                            left=np.nan, right=np.nan) for w, f in zip(grids, fluxes)]
+    stack = np.ma.masked_invalid(np.stack(fluxes))
+    template = matches[0]
+    template.create_table(grid, stack.mean(axis=0).filled(np.nan),
+                          stack.std(axis=0).filled(np.nan))
+    if any(m.label != template.label for m in matches):
+        template.label = "Monte Carlo mean"
+    return template
+
+
+@dataclass
+class _FitDiagnostics:
+    wavelength: np.ndarray
+    residual: np.ndarray
+    sigma: np.ndarray
+    valid: np.ndarray
+    metric: str
+    summary: FitSummary
+
+    def draw(self, main, panel, highlight):
+        wave = self.wavelength
+        if highlight and len(wave) > 1:
+            edges = np.r_[wave[0], (wave[1:] + wave[:-1]) / 2, wave[-1]]
+            boundaries = np.flatnonzero(np.diff(np.r_[False, ~self.valid, False]))
+            for start, stop in boundaries.reshape(-1, 2):
+                for axis in (main, panel):
+                    axis.axvspan(edges[start], edges[stop], color="#8998a8",
+                                 alpha=0.19, lw=0, zorder=-2)
+        usable = np.isfinite(self.sigma) & (self.sigma > 0)
+        if usable.any():
+            values = self.residual[usable] / self.sigma[usable]
+            panel.axhspan(-1, 1, color="#dcefeb", lw=0, zorder=-1)
+            panel.set_ylabel("Residual (σ)")
+        else:
+            usable = np.ones_like(self.residual, dtype=bool)
+            values = self.residual
+            panel.set_ylabel("Residual (fit units)")
+        panel.axhline(0, color="#527084", lw=0.8)
+        panel.scatter(wave[self.valid][usable], values, s=8, color="#116b73", linewidths=0)
+        limit = max(abs(v) for v in panel.get_ylim())
+        panel.set_ylim(-limit, limit)
+        row = self.summary
+        name = r"$\chi^2_\nu$" if self.metric == "reduced-chi2" else self.metric
+        text = (f"{row.label}    ·    {name} = {row.statistic:.3g}    ·    "
+                f"dof = {row.degrees_of_freedom}    ·    scale = {row.scale_factor:.4g}"
+                f"    ·    offset = {row.offset:.3g}")
+        panel.set_title(text, loc="left", fontsize=9, color="#345568", pad=8)
+
+
+_PLOT_STYLE = {
+    "font.family": "DejaVu Sans", "font.size": 10, "text.usetex": False,
+    "mathtext.fontset": "dejavusans", "axes.formatter.use_mathtext": True,
+    "axes.spines.top": False, "axes.spines.right": False, "axes.axisbelow": True,
+    "axes.edgecolor": "#a7b6c3", "axes.labelcolor": "#223e53",
+    "xtick.color": "#41596c", "ytick.color": "#41596c",
+    "legend.edgecolor": "#dae2e8", "legend.framealpha": 0.94,
+}
+
+
 class SED:
 
     def __init__(self, target_name=None):
@@ -205,160 +317,100 @@ class SED:
         self.flux_unit = u.Jy
         self.data = []
         self.results = []
+        self._diagnostics = None
 
     def add(self, waveflux):
         waveflux.data.sort("Wavelength")
         self.data.append(waveflux)
 
-    def compare_with_uncertainties(self, reference, templates, number_of_bands_to_omit=0, trim_wave=False, verbose=True, multi_processing=True, iterations=100, parameter_keys=[]):
+    def compare_with_uncertainties(
+            self, reference, templates, number_of_bands_to_omit=0, trim_wave=False,
+            verbose=True, multi_processing=True, iterations=100, parameter_keys=None, *,
+            random_state=None, n_jobs=None, confidence_level=0.68, metric="reduced-chi2",
+            normalize=True, normalization="legacy", fit_offset=False,
+            uncertainty_floor=0.0, fallback_fraction=0.2, return_result=False
+    ) -> "WaveFlux | MonteCarloResult | None":
+        """Fit independent Gaussian perturbations of the reference.
+
+        Supply an integer random_state for reproducible draws. A positive n_jobs
+        sets the worker count, -1 or None uses available CPUs. multi_processing=False
+        always runs serially. Fitting options follow compare(). Missing errors use
+        the original reference median when all are missing. Otherwise invalid
+        samples are excluded from every draw.
+
+        The default returns a WaveFlux with mean flux and population scatter,
+        or None if no fits succeeded. Set return_result=True for a MonteCarloResult
+        including failed draw counts, label frequencies, and central intervals at
+        confidence_level for the score and numeric model parameters in parameter_keys.
         """
-        Compares the reference data with the provided templates, estimating parameter errors by introducing
-        random noise based on uncertainties. This method runs multiple iterations to compute the uncertainty
-        in the model parameters, using either multi-processing or sequential execution.
+        for name, value in (("iterations", iterations), ("n_jobs", n_jobs)):
+            if name == "n_jobs" and value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or (
+                    value < 1 and not (name == "n_jobs" and value == -1)):
+                raise ValueError(f"Invalid {name}: {value}")
+        if not 0 < confidence_level < 1:
+            raise ValueError("confidence_level must be between zero and one")
+        _validate_errors(uncertainty_floor, fallback_fraction)
+        options = dict(number_of_bands_to_omit=number_of_bands_to_omit, trim_wave=trim_wave,
+                       metric=metric, normalize=normalize, normalization=normalization,
+                       fit_offset=fit_offset, uncertainty_floor=uncertainty_floor,
+                       fallback_fraction=None)
+        baseline = deepcopy(reference)
+        flux = _values(reference.data["Flux"])
+        errors = _values(reference.data["Uncertainty"])
+        valid = np.isfinite(flux) & np.isfinite(_values(reference.data["Wavelength"]))
+        errors = _effective_errors(flux, errors, valid, uncertainty_floor, fallback_fraction)
+        valid &= np.isfinite(errors) & (errors > 0)
+        baseline.data["Uncertainty"] = np.where(valid, errors, np.nan)
+        baseline.data["Flux"] = np.where(valid, flux, np.nan)
 
-        Parameters:
-        -----------
-        reference : WaveFlux
-            The reference data to be compared with the templates. The reference must be an instance of
-            the `WaveFlux` class, containing wavelength, flux, and uncertainty data.
-
-        templates : list of WaveFlux
-            A list of `WaveFlux` templates that are compared to the reference data. Each template should
-            be an instance of `WaveFlux` containing the data to fit to the reference.
-
-        number_of_bands_to_omit : int, optional, default=0
-            The number of photometric bands to omit during the comparison process. Useful for handling
-            bands that might not be reliable or need to be excluded.
-
-        trim_wave : bool, optional, default=False
-            If True, trims the wavelength range to only include the region where both the reference and
-            templates overlap.
-
-        verbose : bool, optional, default=True
-            If True, prints detailed progress messages, including the number of iterations, execution time,
-            and estimated parameter errors.
-
-        multi_processing : bool, optional, default=True
-            If True, uses multiple processing (parallelization) to speed up the computation by distributing
-            the iterations across multiple CPU cores. If False, runs the iterations sequentially.
-
-        iterations : int, optional, default=100
-            The number of iterations to run for estimating the parameter errors. Each iteration involves
-            adding random noise to the reference flux based on the uncertainty and comparing it with the templates.
-
-        parameter_keys : list of str, optional, default=[]
-            A list of keys corresponding to model parameters that should be extracted from the template
-            parameters for error estimation. These parameters are printed with their mean value and standard
-            error after the comparison.
-
-        Returns:
-        --------
-        template : WaveFlux
-            The template with the updated flux, uncertainty, and estimated model parameters. The flux is
-            computed as the mean flux from all iterations, and the uncertainty is the standard deviation of
-            the flux. The model parameters are stored in the `model_params` attribute of the template, along
-            with their errors.
-
-        Notes:
-        ------
-        - This method performs a Monte Carlo simulation by adding random noise to the reference flux in each
-          iteration based on the uncertainty in the reference data. It then compares the noisy reference to
-          the provided templates.
-        - The method uses either parallel processing (multi-processing) or sequential execution to run the
-          iterations. Parallel processing speeds up the estimation of parameter errors by utilizing multiple
-          CPU cores.
-        - After all iterations, the method computes the mean flux and its uncertainty, and also extracts the
-          model parameters and their errors (mean and standard deviation).
-        - The method returns the template that has the updated flux, uncertainty, and model parameters.
-        """
-        if verbose:
-            start_time = time.time()
-            print("Estimating parameter errors ...")
-            print("Number of iterations:", iterations)
-
-        tasks = []
-        for i in range(iterations):
-            # Clone the reference
-            data = reference.data
-            clone = WaveFlux()
-            clone.create_table(data["Wavelength"], data["Flux"], data["Uncertainty"])
-            clone.label = reference.label
-            clone.used_bands = reference.used_bands
-            clone.used_photometry = reference.used_photometry
-            clone.reference = reference.reference
-            clone.photometry = reference.photometry
-            clone.connect_markers = reference.connect_markers
-
-            data = clone.data
-            flux = data["Flux"]
-            uncertainty = data["Uncertainty"]
-
-            # Add some random noise to the flux
-            data["Flux"] = flux + np.random.normal(0, uncertainty)
-            tasks.append((clone, templates, number_of_bands_to_omit, trim_wave))
-
-        # Multi-processing
-        if multi_processing:
-            if verbose:
-                print("  Multi-processing is enabled")
-                try:
-                    print("  Number of CPUs available:", len(os.sched_getaffinity(0)))
-                except:
-                    print("  Number of CPUs in the system:", multiprocessing.cpu_count())
-
-            pool = multiprocessing.Pool()
-            results = pool.starmap(self.call_compare_method, tasks)
-            pool.close()
-            pool.join()
+        workers = (os.cpu_count() or 1) if n_jobs in (None, -1) else int(n_jobs)
+        workers = min(workers, iterations) if multi_processing else 1
+        seeds = np.random.default_rng(random_state).integers(0, 2**63, size=iterations, dtype=np.uint64)
+        templates = list(templates)
+        simulate = partial(_simulate, reference=baseline, templates=templates, options=options)
+        self.data = []
+        self.results = []
+        self._diagnostics = None
+        if not valid.any() or not templates:
+            draws = []
+        elif workers == 1:
+            draws = list(map(simulate, seeds))
         else:
-            results = []
-            for i, task in enumerate(tasks):
-                reference, templates, number_of_bands_to_omit, trim_wave = task
-                result = self.call_compare_method(reference, templates, number_of_bands_to_omit, trim_wave)
-                results.append(result)
-                if verbose:
-                    print(i, result.model_params)
+            with multiprocessing.Pool(workers) as pool:
+                draws = pool.map(simulate, seeds)
 
-        # Collect template parameters
-        template = None
-        fluxes = []
-        statistics = []
-        parameters_list = []
-        for result in results:
-            if result:
-                template = result
-                fluxes.append(result.data["Flux"])
-                statistics.append(result.statistic)
-                parameters_list.append(result.model_params)
-
-        flux = np.mean(fluxes, axis=0)
-        uncertainty = np.std(fluxes, axis=0)  # / np.sqrt(np.size(fluxes, axis=0))
-        statistic = np.mean(statistics)
-        template.data["Flux"] = flux
-        template.data["Uncertainty"] = uncertainty
-        template.statistic = statistic
-
-        # Print mean template parameters with their error
-        mean_parameters = {}
-        for parameter_key in parameter_keys:
-            values = []
-            for parameters in parameters_list:
-                values.append(parameters[parameter_key])
-            param_mean = np.mean(values)
-            param_sem = np.std(values)  # / np.sqrt(np.size(values))
-            print(f"{parameter_key} = {param_mean} ± {param_sem}")
-            mean_parameters[parameter_key] = param_mean
-            mean_parameters[parameter_key + "_err"] = param_sem
-        template.model_params = mean_parameters
-
-        self.add(reference)
-        self.add(template)
-
+        matches = [draw for draw in draws if draw is not None]
+        count = len(matches)
+        frequencies = {label: n / count for label, n in Counter(m.label for m in matches).items()}
+        parameters = {}
+        template = statistic = None
         if verbose:
-            end_time = time.time()
-            elapsed_time = end_time - start_time
-            print("Execution time: {:.2f} seconds".format(elapsed_time))
-
+            print(f"{count}/{iterations} successful fits ({iterations - count} failed)")
+        if matches:
+            statistic = _distribution([m.statistic for m in matches], confidence_level)
+            means = {}
+            for key in parameter_keys or ():
+                values = [(m.model_params or {}).get(key) for m in matches]
+                if not np.all(np.isfinite(np.asarray(values, dtype=float))):
+                    raise ValueError(f"Missing or non-finite model parameter: {key}")
+                summary = _distribution(np.asarray(values, dtype=float), confidence_level)
+                parameters[key] = summary
+                means[key] = summary.mean
+                means[key + "_err"] = summary.std
+                if verbose:
+                    print(f"{key} = {summary.mean} ± {summary.std}")
+            template = _mean_template(matches)
+            template.model_params = means
+            template.statistic = statistic.mean
+            observed = deepcopy(reference)
+            observed.reference = True
+            self.add(observed)
+            self.add(template)
+        if return_result:
+            return MonteCarloResult(template, count, iterations - count, confidence_level,
+                                    frequencies, parameters, statistic)
         return template
 
     def call_compare_method(self, reference, templates, number_of_bands_to_omit, trim_wave):
@@ -450,6 +502,7 @@ class SED:
         - The comparison includes an option to omit bands, normalize flux, trim the wavelength range, and print relevant information.
         """
         self.results = []
+        self._diagnostics = None
         if normalization not in ("legacy", "weighted"):
             raise ValueError("normalization must be 'legacy' or 'weighted'")
         weighted = normalize and normalization == "weighted"
@@ -569,20 +622,24 @@ class SED:
                     hi = tw.searchsorted(rw[overlap][-1]) + 1
                     template.data = data[finite][lo:hi]
                 results.append([statistic, reference, template])
-                if return_result:
+                # Keep the first winner on ties, matching the stable ranking.
+                winner = best_score is None or (statistic > best_score if descending else statistic < best_score)
+                if return_result or winner:
                     wavelengths = rw[overlap][valid]
-                    summaries.append(FitSummary(
+                    summary = FitSummary(
                         label=template.label, statistic=float(statistic),
                         scale_factor=float(scale), offset=float(offset),
                         degrees_of_freedom=len(y) - n_params,
                         wavelength_range=(float(wavelengths[0]), float(wavelengths[-1])),
-                        omitted_bands=omitted))
-                    # Keep only the winner's arrays. Strict comparisons preserve
-                    # the same tie order as the stable results sort.
-                    if best_score is None or (statistic > best_score if descending else statistic < best_score):
+                        omitted_bands=omitted)
+                    if return_result:
+                        summaries.append(summary)
+                    if winner:
                         best_score = statistic
                         best_wavelengths = wavelengths
                         best_residuals = y - x
+                        self._diagnostics = _FitDiagnostics(
+                            rw[overlap], best_residuals.copy(), sigma, valid, metric, summary)
 
                 if verbose:
                     print(f"Compared {reference.label} with {template.label}, statistic = {statistic:e}")
@@ -720,10 +777,11 @@ class SED:
                 all_combinations.append(combined_data)
         return all_combinations
 
+    @plt.rc_context(_PLOT_STYLE)
     def plot(self, spec_uncertainty=False, phot_uncertainty=False, show_grid=False, xscale="linear", yscale="linear", figure_size=None, margins=(0.02, 0.02), line_width=1.0, open_plot=True, plot_format="png",
              output_dir=tempfile.gettempdir(), offset=0, colors=None, label_bands=False, legend_below_plot=False, legend_beside_plot=False, legend_anchor=None, flat_legend=False, legend_no_border=False,
              spectral_features=None, feature_color="black", legend_location="best", reference_on_top=True, x_limits=None, y_limits=None, label_aside_curve=False, label_position="left", additional_legend_text=None,
-             plot_spline=False, detect_gaps=True):
+             plot_spline=False, detect_gaps=True, *, show_residuals=False, highlight_masked=True):
         """
         Plots the spectral energy distribution (SED) of the waveflux data, with various customization options
         for visualizing fluxes, uncertainties, and annotations such as bands, spectral features, and legends.
@@ -828,6 +886,12 @@ class SED:
             Gaps are identified where the difference between adjacent wavelengths exceeds a statistical threshold,
             and the plot will break the line at those points.
 
+        show_residuals : bool
+            Show the winning fit residuals in reference sigma units after compare().
+            Without usable errors, show raw residuals in the original fitting units.
+        highlight_masked : bool
+            Shade samples excluded within the fit overlap on both panels.
+
         Returns:
         --------
         None
@@ -843,27 +907,27 @@ class SED:
           (range of wavelengths) or a line (individual wavelength).
         """
         number_of_waveflux = len(self.data)
-        if figure_size:
-            plt.figure(figsize=(figure_size))
-        plt.rcParams.update({"font.size": 8,
-                             "font.family": "Arial",
-                             "axes.linewidth": 0.7,
-                             "axes.edgecolor": "silver",
-                             "axes.formatter.use_mathtext": True,
-                             "text.usetex": False,
-                             "mathtext.fontset": "custom",
-                             "mathtext.rm": "Arial"
-                             })
+        if show_residuals and self._diagnostics is None:
+            raise ValueError("Run a successful SED.compare() before plotting residuals")
+        if show_residuals:
+            fig, (main, panel) = plt.subplots(
+                2, 1, sharex=True, figsize=figure_size or (9, 6),
+                gridspec_kw={"height_ratios": [3, 1], "hspace": 0.32})
+            plt.sca(main)
+        else:
+            fig, main = plt.subplots(figsize=figure_size or (8, 4.6))
         if colors is None:
-            cmap = plt.get_cmap("tab10")
-            colors = cmap(np.linspace(0, 1, 4 if number_of_waveflux < 5 else number_of_waveflux))
+            palette = ["#174b75", "#d65b26", "#138579", "#835799", "#ba8430",
+                       "#557eac", "#a53d63", "#677f43"]
+            colors = [palette[i % len(palette)] for i in range(number_of_waveflux)]
+        uncertainty_label = "±1σ"
         i = 0
         normalized = False
         for color, waveflux in zip(colors, self.data):
             is_reference = waveflux.reference
             normalized = waveflux.normalized
             label = waveflux.label
-            data = waveflux.data
+            data = waveflux.data.copy()
             if len(data) == 0:
                 continue
             i += 1
@@ -909,32 +973,19 @@ class SED:
                     flux_dense = interp(wl_dense)
                     plt.plot(wl_dense, flux_dense + delta, lw=line_width, color=color, alpha=0.5, zorder=0)
             else:
-                if detect_gaps:
-                    # Calculate the differences between adjacent wavelengths
-                    wavelength_diff = np.diff(wavelength)
+                if detect_gaps and len(wavelength) > 2:
+                    spacing = np.diff(_values(wavelength))
+                    threshold = np.nanmean(spacing) + 2 * np.nanstd(spacing)
+                    gaps = np.flatnonzero(spacing > threshold) + 1
+                    if gaps.size:
+                        # Break the curve without discarding either endpoint.
+                        flux = np.insert(_values(flux), gaps, np.nan)
+                        uncertainty = np.insert(_values(uncertainty), gaps, np.nan)
+                        wavelength = np.insert(_values(wavelength), gaps, np.nan)
 
-                    # Calculate the mean and standard deviation of the wavelength differences
-                    mean_diff = np.mean(wavelength_diff)
-                    std_diff = np.std(wavelength_diff)
-
-                    # Define a threshold as the mean difference plus 2 times the standard deviation
-                    threshold = mean_diff + 2 * std_diff
-
-                    # Print the threshold
-                    # print(f"Calculated threshold for detecting gaps: {threshold}")
-
-                    # Detect indices where the wavelength difference exceeds the threshold
-                    gap_indices = (np.nonzero(wavelength_diff > threshold)[0] + 1)  # Adjust indices
-
-                    # Print gap positions
-                    # print(f"Indices of gaps: {gap_indices}")
-                    # print(f"Gap starts at wavelengths: {wavelength[gap_indices - 1]}")
-                    # print(f"Gap ends at wavelengths: {wavelength[gap_indices]}")
-
-                    for idx in gap_indices:
-                        flux[idx] = np.nan  # Insert NaN values to create gaps
-
-                if plot_spline:
+                if (plot_spline and len(wavelength) > 1 and np.all(np.diff(wavelength) > 0)
+                        and np.isfinite(_values(flux)).all()
+                        and (not spec_uncertainty or np.isfinite(_values(uncertainty)).all())):
                     interp = PchipInterpolator(wavelength, flux)
                     if spec_uncertainty:
                         interp_unc = PchipInterpolator(wavelength, uncertainty)
@@ -950,7 +1001,8 @@ class SED:
                     plt.fill_between(_matplotlib_array(wavelength),
                                      _matplotlib_array(flux_lower_bound + delta),
                                      _matplotlib_array(flux_upper_bound + delta),
-                                     color=color, alpha=0.2, label="Uncertainty")
+                                     color=color, alpha=0.16, lw=0, label=uncertainty_label)
+                    uncertainty_label = "_nolegend_"
             if label_aside_curve:
                 if label_position == "left" or label_position == "both":
                     plt.text(wavelength[0], (flux + delta)[0], waveflux.label, fontsize=7, color=color, ha="right", va="bottom")
@@ -960,25 +1012,15 @@ class SED:
         plt.xscale(xscale)
         plt.yscale(yscale)
 
-        plt.gca().xaxis.set_major_formatter(FormatStrFormatter("%.1f"))
-        plt.gca().xaxis.set_minor_formatter(FormatStrFormatter("%.1f"))
-
-        if yscale == "log":
-            formatter = ScalarFormatter(useMathText=True)
-            formatter.set_scientific(True)
-            plt.gca().yaxis.set_major_formatter(formatter)
-
         if show_grid:
-            plt.grid(color="grey", alpha=0.3, linestyle="-.", linewidth=0.2, axis="both", which="both")
-            plt.gca().tick_params(axis="x", which="both", length=0)
-            plt.gca().tick_params(axis="y", which="both", length=0)
-        else:
-            plt.gca().tick_params(axis="x", which="both", length=2, width=0.2)
-            plt.gca().tick_params(axis="y", which="both", length=2, width=0.2)
+            main.grid(color="#dce5eb", linewidth=0.6)
+            if show_residuals:
+                panel.grid(color="#dce5eb", linewidth=0.6)
 
         plt.margins(x=margins[0], y=margins[1])
 
-        plt.xlabel(f"Wavelength [{u.um:latex}]")
+        xlabel_axis = panel if show_residuals else main
+        xlabel_axis.set_xlabel("Wavelength (µm)", labelpad=7)
         if normalized:
             plt.ylabel("Normalized Flux")
         else:
@@ -998,7 +1040,7 @@ class SED:
             if ymax:
                 plt.ylim(top=ymax)
 
-        legend_fontsize = 7.5
+        legend_fontsize = 9
 
         if not label_aside_curve:
             if additional_legend_text:
@@ -1009,7 +1051,7 @@ class SED:
             else:
                 handles, labels = None, None
             if legend_below_plot:
-                anchor = legend_anchor if legend_anchor else (0.5, -0.2)
+                anchor = legend_anchor if legend_anchor else (0.5, -0.95 if show_residuals else -0.24)
                 if handles and labels:
                     legend = plt.legend(handles, labels, bbox_to_anchor=anchor, loc="center", fontsize=legend_fontsize)
                 else:
@@ -1038,7 +1080,7 @@ class SED:
                     legend.get_frame().set_linewidth(0.5)
 
         if self.target_name:
-            plt.title(self.target_name)
+            main.set_title(self.target_name, fontsize=14, fontweight="bold", color="#16364e", pad=15)
 
         # Plot spectral features
         if spectral_features:
@@ -1099,12 +1141,15 @@ class SED:
                         plt.vlines(x=wavelength, ymin=ymin, ymax=ymin + line_length, lw=0.5, color=feature_color, linestyle="-")
                     plt.text(np.nanmean(wavelengths), ymin + line_length, f"{feature_label}", fontsize=7, color=feature_color, ha="center", va="bottom")
 
+        if show_residuals:
+            self._diagnostics.draw(main, panel, highlight_masked)
+
         # Save and open the plot
         target_name = self.target_name if self.target_name else "SED"
         target_name = target_name.replace(" ", "_")
         filename = join(output_dir, target_name + "." + plot_format)
         plt.savefig(filename, dpi=300, bbox_inches="tight", format=plot_format)
-        plt.close()
+        plt.close(fig)
 
         # Show plot
         if open_plot:

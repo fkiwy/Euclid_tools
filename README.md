@@ -509,6 +509,73 @@ a spectrum constructed from quantities). Later plot conversions can change
 the shared `best_match` object. The `omitted_bands` tuple records deliberate
 photometric omissions only.
 
+#### Plotting fit residuals
+
+Use `number_of_matches` to overlay the top templates. The lower panel always
+describes the winning template from the latest successful comparison.
+
+```python
+sed = SED("Spectrum comparison")
+best = sed.compare(spectrum, templates, number_of_matches=2,
+                   normalization="weighted", trim_wave=True)
+if best is not None:
+    sed.plot(show_residuals=True, spec_uncertainty=True, show_grid=True,
+             output_dir=".", open_plot=False)
+```
+
+The lower panel shows observed minus fitted flux divided by the positive
+reference errors used at fit time, including any applied floor or fallback.
+The green band marks ±1σ. For unweighted comparisons with partial errors,
+only points with usable errors appear there. If none are available, the
+panel shows raw differences in the original fitting units. Display offsets
+and subsequent flux conversions leave these diagnostics unchanged.
+
+Gray shading marks excluded reference samples within the wavelength overlap.
+Set `highlight_masked=False` to hide it. The upper uncertainty envelopes
+use the plotted data's own uncertainties. A regular `sed.plot()` keeps
+the single-panel layout. The residual panel requires a successful
+`sed.compare()` and is unavailable for Monte Carlo averages.
+
+#### Monte Carlo uncertainty estimates
+
+Use a fixed integer seed to reproduce the same Gaussian draws across worker
+counts. Run multiprocessing examples under a main guard on platforms that
+start fresh Python processes.
+
+```python
+if __name__ == "__main__":
+    result = SED().compare_with_uncertainties(
+        spectrum, templates, iterations=100, random_state=42, n_jobs=2,
+        metric="student-t", normalization="weighted",
+        confidence_level=0.68, return_result=True,
+    )
+    print(result.successful_iterations, result.failed_iterations)
+    print(result.template_frequencies)
+    if result.statistic is not None:
+        print(result.statistic.median, result.statistic.lower, result.statistic.upper)
+```
+
+Use `n_jobs=1` or `multi_processing=False` for serial execution.
+The default and `n_jobs=-1` use up to one worker per CPU. All comparison
+metrics and normalization settings are supported. Each sample uses the
+reference errors independently. If all errors are missing, the fallback
+uses the original reference before perturbation. Invalid errors exclude
+those samples even for unweighted metrics.
+
+The default return is the mean fitted `WaveFlux` with population standard
+deviations, also available as `result.template` in a `MonteCarloResult`.
+Different wavelength grids are combined on their union. Only templates
+covering each wavelength contribute there, so sample counts can vary.
+Draws without a valid match count as failures and are excluded from summaries.
+If all draws fail, the mean template and score summary are `None`.
+
+Frequencies group successful selections by template label. Use unique labels
+to distinguish templates. Supply `parameter_keys=["temperature"]` if every
+winning template has a numeric `model_params["temperature"]`. Each entry in
+`result.parameters` and the score summary report mean, population standard
+deviation (`std`), median, and central percentile bounds (`lower`, `upper`).
+These describe variation under the assumed measurement noise.
+
 ## Release and archive guides
 
 - [DR1-Foundation support and scientific limits](docs/DR1_FOUNDATION.md)
