@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from flux_comp.core import SED, WaveFlux
+from flux_comp.core import FitResult, SED, WaveFlux
 
 
 def spectrum(flux, errors=None, wave=None):
@@ -84,3 +84,49 @@ def test_errors_and_degrees_of_freedom():
 def test_invalid_options(options):
     with pytest.raises(ValueError):
         SED().compare(spectrum([1, 2]), [spectrum([1, 2])], **options)
+
+
+def test_fit_result_reports_only_scored_samples():
+    ref = spectrum([50, 6, 99, 5, 10, 50], [1, 1, 0, 1, 1, 1])
+    tpl = spectrum([1, 1.5, 2, 3], wave=[1, 2, 3, 4])
+    sed = SED()
+    result = sed.compare(ref, [tpl], normalization="weighted", fit_offset=True,
+                         trim_wave=True, return_result=True)
+    assert isinstance(result, FitResult)
+    assert result.best_match is sed.get_best_match()
+    assert result.metric == "reduced-chi2"
+    assert result.statistic == pytest.approx(6)
+    assert result.scale_factor == pytest.approx(2)
+    assert result.offset == pytest.approx(3)
+    assert result.degrees_of_freedom == 1
+    assert result.wavelength_range == (1, 4)
+    np.testing.assert_array_equal(result.wavelengths, [1, 3, 4])
+    np.testing.assert_allclose(result.residuals, [1, -2, 1])
+    assert sed.compare(ref, [], return_result=True) is None
+
+
+def test_fit_result_cosine_ranking_and_ties():
+    sed = SED()
+    templates = [spectrum([0, 1]), spectrum([2, 0]), spectrum([1, 0])]
+    for tpl, label in zip(templates, ["other", "first", "second"]):
+        tpl.label = label
+    result = sed.compare(spectrum([1, 0]), templates, metric="cosine-similarity",
+                         normalize=False, return_result=True)
+    assert [row.label for row in result.ranking] == ["first", "second", "other"]
+    assert [row.statistic for row in result.ranking] == [r[0] for r in sed.results]
+    assert result.scale_factor == 1 and result.offset == 0
+    assert result.degrees_of_freedom == 2
+    np.testing.assert_array_equal(result.residuals, [-1, 0])
+
+
+def test_fit_result_omitted_bands():
+    ref = spectrum([1, 99, 3])
+    ref.photometry = True
+    ref.used_bands = ["J", "H", "K"]
+    ref.used_photometry = {band: [10, 1] for band in ref.used_bands}
+    result = SED().compare(ref, [spectrum([1, 2, 3])], number_of_bands_to_omit=1,
+                           return_result=True)
+    assert result.omitted_bands == ("H",)
+    assert result.statistic == 0
+    assert len(result.ranking) == 3
+    np.testing.assert_array_equal(result.wavelengths, [0, 2])

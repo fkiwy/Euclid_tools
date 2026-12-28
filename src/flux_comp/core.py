@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import warnings
+from dataclasses import dataclass, field
 from io import BytesIO
 from os.path import isfile, join
 
@@ -123,7 +124,7 @@ def _samples(observed, errors, model, metric, weighted, floor, fallback):
             errors = np.full_like(observed, fallback * np.median(np.abs(observed[valid])))
         errors = np.where(errors >= 0, np.maximum(errors, floor), np.nan)
         valid &= np.isfinite(errors) & (errors > 0)
-    return observed[valid], errors[valid], model[valid]
+    return observed[valid], errors[valid], model[valid], valid
 
 
 def _fit_scale(y, sigma, x, method, fit_offset):
@@ -145,6 +146,55 @@ def _fit_scale(y, sigma, x, method, fit_offset):
         return None
     scale = np.sum(weights * (x - x0) * (y - y0)) / denominator
     return scale, y0 - scale * x0
+
+
+@dataclass(frozen=True)
+class FitSummary:
+    """Scalar diagnostics for one template and band selection at fit time."""
+
+    label: str
+    statistic: float
+    scale_factor: float
+    offset: float
+    degrees_of_freedom: int
+    wavelength_range: tuple[float, float]
+    omitted_bands: tuple[str, ...]
+
+
+@dataclass(frozen=True, eq=False)
+class FitResult:
+    """Best fit with observed minus fitted flux on the scored wavelength grid."""
+
+    best_match: "WaveFlux"
+    metric: str
+    ranking: tuple[FitSummary, ...]
+    wavelengths: np.ndarray = field(repr=False)
+    residuals: np.ndarray = field(repr=False)
+
+
+    @property
+    def statistic(self) -> float:
+        return self.ranking[0].statistic
+
+    @property
+    def scale_factor(self) -> float:
+        return self.ranking[0].scale_factor
+
+    @property
+    def offset(self) -> float:
+        return self.ranking[0].offset
+
+    @property
+    def degrees_of_freedom(self) -> int:
+        return self.ranking[0].degrees_of_freedom
+
+    @property
+    def wavelength_range(self) -> tuple[float, float]:
+        return self.ranking[0].wavelength_range
+
+    @property
+    def omitted_bands(self) -> tuple[str, ...]:
+        return self.ranking[0].omitted_bands
 
 
 class SED:
@@ -317,7 +367,8 @@ class SED:
 
     def compare(self, reference, templates, number_of_matches=1, number_of_bands_to_omit=0, metric="reduced-chi2", trim_wave=False, verbose=False, plot=False, print_observed_photometry=False, print_template_photometry=False,
                 add_stat_to_template_label=False, normalize=True, *, normalization="legacy",
-                fit_offset=False, uncertainty_floor=0.0, fallback_fraction=0.2):
+                fit_offset=False, uncertainty_floor=0.0, fallback_fraction=0.2,
+                return_result=False) -> "WaveFlux | FitResult | None":
         """
         Compares the flux data of a reference object (WaveFlux) with a list of template objects (WaveFlux)
         using a specified comparison metric. The method computes a statistic (e.g., reduced-chi2, delta, or chi2)
@@ -382,10 +433,13 @@ class SED:
         fallback_fraction : float or None
             When all errors are missing, use this fraction of the median
             absolute observed flux. None disables the fallback.
+        return_result : bool
+            Return a FitResult with the winning diagnostics and all valid
+            candidates in score order. The default returns the winning template.
 
         Returns:
         --------
-        best_match : WaveFlux or None
+        best_match : WaveFlux or FitResult or None
             The template with the best match to the reference based on the comparison metric. If no match is found,
             returns None.
 
@@ -411,6 +465,7 @@ class SED:
             print("Flux array is empty. Nothing to compare with.")
             return None
 
+        original_bands = tuple(reference.used_bands)
         references = []
         if reference.photometry and number_of_bands_to_omit > 0:
             data = reference.data
@@ -441,7 +496,11 @@ class SED:
             references.append(reference)
 
         results = []
+        summaries = []
+        descending = metric == "cosine-similarity"
+        best_score = None
         for reference0 in references:
+            omitted = tuple(b for b in original_bands if b not in reference0.used_bands)
             for template0 in templates:
                 # Clone the reference (the clone will be modified here after, the original must remain the same)
                 data = reference0.data
@@ -485,11 +544,12 @@ class SED:
                 if not overlap.any():
                     continue
                 model = np.interp(rw[overlap], tw, _values(data["Flux"])[finite])
-                y, sigma, x = _samples(
+                y, sigma, x, valid = _samples(
                     reference.data["Flux"][overlap], reference.data["Uncertainty"][overlap],
                     model, metric, weighted, uncertainty_floor, fallback_fraction)
                 if not y.size:
                     continue
+                scale, offset = 1.0, 0.0
                 if normalize:
                     fit = _fit_scale(y, sigma, x, normalization, fit_offset)
                     if fit is None:
@@ -509,11 +569,25 @@ class SED:
                     hi = tw.searchsorted(rw[overlap][-1]) + 1
                     template.data = data[finite][lo:hi]
                 results.append([statistic, reference, template])
+                if return_result:
+                    wavelengths = rw[overlap][valid]
+                    summaries.append(FitSummary(
+                        label=template.label, statistic=float(statistic),
+                        scale_factor=float(scale), offset=float(offset),
+                        degrees_of_freedom=len(y) - n_params,
+                        wavelength_range=(float(wavelengths[0]), float(wavelengths[-1])),
+                        omitted_bands=omitted))
+                    # Keep only the winner's arrays. Strict comparisons preserve
+                    # the same tie order as the stable results sort.
+                    if best_score is None or (statistic > best_score if descending else statistic < best_score):
+                        best_score = statistic
+                        best_wavelengths = wavelengths
+                        best_residuals = y - x
 
                 if verbose:
                     print(f"Compared {reference.label} with {template.label}, statistic = {statistic:e}")
 
-        results.sort(key=lambda x: x[0], reverse=True if metric == "cosine-similarity" else False)
+        results.sort(key=lambda x: x[0], reverse=descending)
         self.results = results
         best_match = None
         number_of_results = 0
@@ -567,6 +641,9 @@ class SED:
         if plot and best_match is not None:
             self.plot()
 
+        if return_result and best_match is not None:
+            summaries.sort(key=lambda row: row.statistic, reverse=descending)
+            return FitResult(best_match, metric, tuple(summaries), best_wavelengths, best_residuals)
         return best_match
 
     def as_si(self, x, ndp):
@@ -582,7 +659,7 @@ class SED:
             raise ValueError("n_params must be a nonnegative integer")
         samples = _samples(ref_flux, ref_uncertainty, tpl_flux, metric, False,
                            uncertainty_floor, fallback_fraction)
-        return self._score(*samples, metric, n_params)
+        return self._score(*samples[:3], metric, n_params)
 
     def _score(self, ref_flux, ref_uncertainty, tpl_flux, metric, n_params):
         dof = len(ref_flux) - n_params

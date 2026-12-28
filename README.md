@@ -484,6 +484,31 @@ the default substitutes 20% of the median absolute observed flux.
 Set `fallback_fraction=None` to disable this assumption. If no template
 has a valid score, `compare` returns `None`.
 
+#### Structured fitting results
+
+Pass `return_result=True` to receive a `FitResult` from `flux_comp.core`.
+The default return value remains the winning `WaveFlux`. Both modes return
+`None` if no candidate can be scored.
+
+```python
+result = SED().compare(spectrum, templates, normalization="weighted",
+                       return_result=True)
+if result is not None:
+    print(result.best_match.label, result.statistic, result.degrees_of_freedom)
+    print(result.scale_factor, result.offset, result.wavelength_range)
+    for row in result.ranking[:5]:
+        print(row.label, row.statistic, row.omitted_bands)
+```
+
+Each `FitSummary` in `ranking` describes one valid template and band selection,
+best first, regardless of `number_of_matches`. The fitted model is
+`scale_factor * template_flux + offset`. The winning `residuals` are observed
+minus fitted flux, aligned with `wavelengths` on the valid reference samples.
+Both arrays retain their values at fit time (normally Jy and microns for
+a spectrum constructed from quantities). Later plot conversions can change
+the shared `best_match` object. The `omitted_bands` tuple records deliberate
+photometric omissions only.
+
 ## Release and archive guides
 
 - [DR1-Foundation support and scientific limits](docs/DR1_FOUNDATION.md)
