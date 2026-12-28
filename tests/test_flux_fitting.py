@@ -219,3 +219,59 @@ def test_plot_gap_preserves_spectrum(tmp_path):
     sed.add(ref)
     sed.plot(open_plot=False, output_dir=tmp_path, spec_uncertainty=True)
     np.testing.assert_array_equal(ref.data["Flux"], np.arange(10))
+
+
+def test_compact_ranking_matches_full_with_band_subsets():
+    ref = spectrum([3, 1, 2, 4], wave=[3, 1, 2, 4])
+    ref.photometry = True
+    ref.used_bands = list("abcd")
+    ref.used_photometry = {band: [1, 1] for band in ref.used_bands}
+    templates = [spectrum([4, 1, 2], wave=[4, 1, 2]), spectrum([2, 1], wave=[1, 4])]
+    options = dict(number_of_matches=2, number_of_bands_to_omit=2, trim_wave=True,
+                   return_result=True)
+    full, compact = SED(), SED()
+    expected = full.compare(ref, templates, **options)
+    actual = compact.compare(ref, iter(templates), retain_results=False, **options)
+    assert len(full.results) == len(actual.ranking) == 20
+    assert len(compact.results) == 2
+    assert actual.ranking == expected.ranking
+    np.testing.assert_array_equal(actual.residuals, expected.residuals)
+    np.testing.assert_array_equal(ref.data["Wavelength"], [3, 1, 2, 4])
+    compact.results[0][1].data["Flux"][0] = 900
+    assert compact.results[1][1].data["Flux"][0] != 900
+
+
+def test_batched_monte_carlo_matches_scalar(monkeypatch):
+    from flux_comp import core
+
+    ref = spectrum([1, 2, 3], [0.1, 0.3, 0.2])
+    templates = [spectrum([1, 3], wave=[0, 2]), spectrum([1, 2.2, 3])]
+    for i, template in enumerate(templates):
+        template.label = str(i)
+    options = dict(iterations=12, n_jobs=1, random_state=22, normalization="weighted",
+                   return_result=True, verbose=False, uncertainty_floor=0.15)
+    actual = SED().compare_with_uncertainties(ref, templates, **options)
+    monkeypatch.setattr(core, "_dense_models", lambda *args: None)
+    expected = SED().compare_with_uncertainties(ref, templates, **options)
+    assert actual.template_frequencies == expected.template_frequencies
+    assert actual.statistic == expected.statistic
+    np.testing.assert_array_equal(actual.template.data["Flux"], expected.template.data["Flux"])
+
+
+def test_interpolation_reused_only_within_run(monkeypatch):
+    ref = spectrum([1, 2, 3])
+    tpl = spectrum([1, 3], wave=[0, 2])
+    original = np.interp
+    calls = []
+
+    def track(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(np, "interp", track)
+    options = dict(n_jobs=1, iterations=4, random_state=1, verbose=False, normalize=False)
+    first = SED().compare_with_uncertainties(ref, [tpl], **options)
+    tpl.data["Flux"][0] = 20
+    second = SED().compare_with_uncertainties(ref, [tpl], **options)
+    assert len(calls) == 2
+    assert first.statistic != second.statistic

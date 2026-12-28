@@ -10,7 +10,7 @@ import sys
 import tempfile
 import warnings
 from collections import Counter
-from copy import deepcopy
+from copy import copy, deepcopy
 from functools import partial
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -99,13 +99,76 @@ class FilterID(Enum):
     W4 = "WISE/WISE.W4/Vega"
 
 
-class Bucket:
+def _sorted_spectrum(source):
+    """Keep inputs read-only and avoid a table sort on already ordered spectra."""
+    obj = copy(source)
+    data = source.data
+    obj.create_table(data["Wavelength"], data["Flux"], data["Uncertainty"])
+    wave = _values(obj.data["Wavelength"])
+    if not np.all(wave[:-1] <= wave[1:]):
+        obj.data.sort("Wavelength")
+    return obj
 
-    def __init__(self, x):
-        self.x = x
+
+def _references(source, omit):
+    if not source.photometry or omit <= 0:
+        yield _sorted_spectrum(source)
+        return
+    bands = source.used_bands
+    photometry = list(source.used_photometry.items())
+    for count in range(1, min(omit + 1, len(bands))):
+        for indices in itertools.combinations(range(len(bands)), len(bands) - count):
+            subset = copy(source)
+            subset.data = source.data[list(indices)]
+            subset.used_bands = [bands[i] for i in indices]
+            subset.used_photometry = dict(photometry[i] for i in indices)
+            yield _sorted_spectrum(subset)
+
+
+class _PreparedTemplate:
+    """One sorted template, optionally interpolated once for a fixed simulation grid."""
+
+    def __init__(self, source, grid=None):
+        self.source = _sorted_spectrum(source)
+        data = self.source.data
+        wave = _values(data["Wavelength"])
+        self.finite = np.isfinite(wave)
+        self.wave = wave[self.finite]
+        self.flux = _values(data["Flux"])[self.finite]
+        self.cached = None
+        if grid is not None:
+            self.cached = self.align(grid)
+
+    def align(self, grid):
+        if self.cached is not None:
+            return self.cached
+        if not self.wave.size:
+            return None
+        overlap = np.isfinite(grid) & (grid >= self.wave[0]) & (grid <= self.wave[-1])
+        if not overlap.any():
+            return None
+        points = grid[overlap]
+        if np.array_equal(points, self.wave) and np.all(np.diff(points) > 0):
+            return overlap, self.flux
+        return overlap, np.interp(points, self.wave, self.flux)
+
+    def fitted(self, scale, offset, bounds, normalize):
+        template = copy(self.source)
+        data = self.source.data
+        if bounds is not None:
+            lo = self.wave.searchsorted(bounds[0], side="right") - 1
+            hi = self.wave.searchsorted(bounds[1]) + 1
+            data = data[self.finite][lo:hi]
+        template.data = data.copy()
+        if normalize:
+            template.data["Flux"] = scale * data["Flux"].astype(float) + offset
+            template.data["Uncertainty"] = abs(scale) * data["Uncertainty"].astype(float)
+        return template
 
 
 def _values(column):
+    if type(column) is np.ndarray:
+        return np.asarray(column, dtype=float)
     return np.ma.asarray(column, dtype=float).filled(np.nan)
 
 
@@ -133,7 +196,7 @@ def _samples(observed, errors, model, metric, weighted, floor, fallback):
 
 
 def _fit_scale(y, sigma, x, method, fit_offset):
-    """Return scale and intercept, or None for an unidentifiable fit."""
+    """Fit one model, or a stack for scale-only weighted fitting."""
     if method == "legacy":
         if x.mean() == 0:
             return None
@@ -146,10 +209,10 @@ def _fit_scale(y, sigma, x, method, fit_offset):
     y0 = np.average(y, weights=weights) if fit_offset else 0.0
     if fit_offset and np.ptp(x) == 0:
         return None
-    denominator = np.sum(weights * (x - x0) ** 2)
-    if denominator == 0:
+    denominator = np.sum(weights * (x - x0) ** 2, axis=-1)
+    if np.any(denominator == 0):
         return None
-    scale = np.sum(weights * (x - x0) * (y - y0)) / denominator
+    scale = np.sum(weights * (x - x0) * (y - y0), axis=-1) / denominator
     return scale, y0 - scale * x0
 
 
@@ -232,13 +295,46 @@ def _distribution(values, confidence):
     return DistributionSummary(np.mean(values), np.std(values), median, lower, upper)
 
 
-def _simulate(seed, reference, templates, options):
+def _dense_models(reference, templates, options):
+    """Batch complete weighted chi-square grids with bounded temporary storage."""
+    if (options["metric"] != "reduced-chi2" or options["normalization"] != "weighted"
+            or not options["normalize"] or options["fit_offset"] or len(templates) < 2):
+        return None
+    data = reference.data
+    if (len(data) < 2 or len(data) * len(templates) > 1_000_000
+            or not np.all(np.diff(_values(data["Wavelength"])) > 0)
+            or not np.isfinite(_values(data["Flux"])).all()):
+        return None
+    if any(t.cached is None or not t.cached[0].all()
+           or not np.isfinite(t.cached[1]).all() for t in templates):
+        return None
+    return np.stack([t.cached[1] for t in templates])
+
+
+def _simulate(seeds, reference, templates, options):
     """Use a separate SED and random stream for each draw, independent of scheduling."""
     sample = deepcopy(reference)
     flux = _values(sample.data["Flux"])
     errors = _values(sample.data["Uncertainty"])
-    sample.data["Flux"] = np.random.default_rng(seed).normal(flux, errors)
-    return SED().compare(sample, templates, **options)
+    models = _dense_models(reference, templates, options)
+    # Match the float32 conversion performed by WaveFlux.create_table.
+    sigma = errors.astype(np.float32).astype(float)
+    if not np.all(np.isfinite(sigma) & (sigma > 0)):
+        models = None
+    matches = []
+    for seed in seeds:
+        sample.data["Flux"] = np.random.default_rng(seed).normal(flux, errors)
+        sed = SED()
+        candidates = templates
+        if models is not None:
+            y = _values(sample.data["Flux"]).astype(np.float32).astype(float)
+            fit = _fit_scale(y, sigma, models, "weighted", False)
+            if fit is not None:
+                scores = sed._score(y, sigma, models * fit[0][:, None], "reduced-chi2", 1)
+                if np.isfinite(scores).all():
+                    candidates = [templates[np.argmin(scores)]]
+        matches.append(sed.compare(sample, candidates, retain_results=False, **options))
+    return matches
 
 
 def _mean_template(matches):
@@ -368,7 +464,11 @@ class SED:
         workers = (os.cpu_count() or 1) if n_jobs in (None, -1) else int(n_jobs)
         workers = min(workers, iterations) if multi_processing else 1
         seeds = np.random.default_rng(random_state).integers(0, 2**63, size=iterations, dtype=np.uint64)
-        templates = list(templates)
+        # Only cache alignments when all draws use one grid. Band subsets vary.
+        grid = None
+        if not (baseline.photometry and number_of_bands_to_omit > 0):
+            grid = _values(_sorted_spectrum(baseline).data["Wavelength"])
+        templates = [_PreparedTemplate(t, grid) for t in templates]
         simulate = partial(_simulate, reference=baseline, templates=templates, options=options)
         self.data = []
         self.results = []
@@ -376,10 +476,11 @@ class SED:
         if not valid.any() or not templates:
             draws = []
         elif workers == 1:
-            draws = list(map(simulate, seeds))
+            draws = simulate(seeds)
         else:
             with multiprocessing.Pool(workers) as pool:
-                draws = pool.map(simulate, seeds)
+                batches = pool.map(simulate, np.array_split(seeds, workers), chunksize=1)
+                draws = itertools.chain.from_iterable(batches)
 
         matches = [draw for draw in draws if draw is not None]
         count = len(matches)
@@ -420,7 +521,7 @@ class SED:
     def compare(self, reference, templates, number_of_matches=1, number_of_bands_to_omit=0, metric="reduced-chi2", trim_wave=False, verbose=False, plot=False, print_observed_photometry=False, print_template_photometry=False,
                 add_stat_to_template_label=False, normalize=True, *, normalization="legacy",
                 fit_offset=False, uncertainty_floor=0.0, fallback_fraction=0.2,
-                return_result=False) -> "WaveFlux | FitResult | None":
+                return_result=False, retain_results=True) -> "WaveFlux | FitResult | None":
         """
         Compares the flux data of a reference object (WaveFlux) with a list of template objects (WaveFlux)
         using a specified comparison metric. The method computes a statistic (e.g., reduced-chi2, delta, or chi2)
@@ -488,6 +589,9 @@ class SED:
         return_result : bool
             Return a FitResult with the winning diagnostics and all valid
             candidates in score order. The default returns the winning template.
+        retain_results : bool
+            Set False to store only number_of_matches full pairs in self.results.
+            The structured ranking still includes every valid candidate.
 
         Returns:
         --------
@@ -519,87 +623,27 @@ class SED:
             return None
 
         original_bands = tuple(reference.used_bands)
-        references = []
-        if reference.photometry and number_of_bands_to_omit > 0:
-            data = reference.data
-            ref_wavelength = data["Wavelength"]
-            ref_flux = data["Flux"]
-            ref_uncertainty = data["Uncertainty"]
-            used_photometry = list(reference.used_photometry.items())
-            used_photometry = [Bucket(x) for x in used_photometry]
-            phot_combinations = self.calculate_combinations(used_photometry, number_of_bands_to_omit)
-            band_combinations = self.calculate_combinations(reference.used_bands, number_of_bands_to_omit)
-            wavelength_combinations = self.calculate_combinations(ref_wavelength, number_of_bands_to_omit)
-            flux_combinations = self.calculate_combinations(ref_flux, number_of_bands_to_omit)
-            uncertainty_combinations = self.calculate_combinations(ref_uncertainty, number_of_bands_to_omit)
-            for _, (phot, bands, wavelength, flux, uncertainty) in enumerate(zip(phot_combinations, band_combinations, wavelength_combinations, flux_combinations, uncertainty_combinations)):
-                wf = WaveFlux()
-                wf.create_table(wavelength, flux, uncertainty)
-                wf.label = reference.label
-                wf.used_bands = bands.tolist()
-                used_photometry = {}
-                for bucket in phot:
-                    used_photometry[bucket.x[0]] = bucket.x[1]
-                wf.used_photometry = used_photometry
-                wf.reference = True
-                wf.photometry = reference.photometry
-                wf.connect_markers = reference.connect_markers
-                references.append(wf)
-        else:
-            references.append(reference)
-
+        references = _references(reference, number_of_bands_to_omit)
+        prepared = [t if isinstance(t, _PreparedTemplate) else _PreparedTemplate(t)
+                    for t in templates]
         results = []
         summaries = []
         descending = metric == "cosine-similarity"
         best_score = None
         for reference0 in references:
             omitted = tuple(b for b in original_bands if b not in reference0.used_bands)
-            for template0 in templates:
-                # Clone the reference (the clone will be modified here after, the original must remain the same)
-                data = reference0.data
-                reference = WaveFlux()
-                reference.create_table(data["Wavelength"], data["Flux"], data["Uncertainty"])
-                reference.label = reference0.label
-                reference.used_bands = reference0.used_bands
-                reference.used_photometry = reference0.used_photometry
-                reference.reference = True
-                reference.photometry = reference0.photometry
-                reference.connect_markers = reference0.connect_markers
-
-                # Sort the reference data by wavelength
-                data = reference.data
-                data.sort("Wavelength")
-                ref_wavelength = data["Wavelength"]
-
-                # Clone the template (the clone will be modified here after, the original must remain the same)
-                data = template0.data
-                template = WaveFlux()
-                template.create_table(data["Wavelength"], data["Flux"], data["Uncertainty"])
-                template.label = template0.label
-                template.used_bands = template0.used_bands
-                template.used_photometry = template0.used_photometry
-                template.template = template0.reference
-                template.photometry = template0.photometry
-                template.connect_markers = template0.connect_markers
-                template.model_params = template0.model_params
-
-                # Sort the template data by wavelength
-                data = template.data
-                data.sort("Wavelength")
-                tpl_wavelength = data["Wavelength"]
-
-                rw, tw = _values(ref_wavelength), _values(tpl_wavelength)
-                finite = np.isfinite(tw)
-                tw = tw[finite]
-                if not tw.size:
+            reference0.reference = True
+            rw = _values(reference0.data["Wavelength"])
+            observed = _values(reference0.data["Flux"])
+            errors = _values(reference0.data["Uncertainty"])
+            for candidate in prepared:
+                aligned = candidate.align(rw)
+                if aligned is None:
                     continue
-                overlap = np.isfinite(rw) & (rw >= tw[0]) & (rw <= tw[-1])
-                if not overlap.any():
-                    continue
-                model = np.interp(rw[overlap], tw, _values(data["Flux"])[finite])
+                overlap, model = aligned
                 y, sigma, x, valid = _samples(
-                    reference.data["Flux"][overlap], reference.data["Uncertainty"][overlap],
-                    model, metric, weighted, uncertainty_floor, fallback_fraction)
+                    observed[overlap], errors[overlap], model, metric, weighted,
+                    uncertainty_floor, fallback_fraction)
                 if not y.size:
                     continue
                 scale, offset = 1.0, 0.0
@@ -609,25 +653,25 @@ class SED:
                         continue
                     scale, offset = fit
                     x = scale * x + offset
-                    data["Flux"] = scale * data["Flux"].astype(float) + offset
-                    data["Uncertainty"] = abs(scale) * data["Uncertainty"].astype(float)
 
                 statistic = self._score(y, sigma, x, metric, n_params)
                 if not np.isfinite(statistic):
                     continue
+                # Delay table copies until the retained candidates are known.
+                bounds = None
                 if trim_wave:
-                    reference.data = reference.data[overlap]
-                    # Retain the bracketing points used by linear interpolation.
-                    lo = tw.searchsorted(rw[overlap][0], side="right") - 1
-                    hi = tw.searchsorted(rw[overlap][-1]) + 1
-                    template.data = data[finite][lo:hi]
-                results.append([statistic, reference, template])
+                    points = rw[overlap]
+                    bounds = (points[0], points[-1])
+                results.append((statistic, reference0, candidate, scale, offset, bounds))
+                if not retain_results and 0 < number_of_matches < len(results):
+                    results.sort(key=lambda row: row[0], reverse=descending)
+                    results.pop()
                 # Keep the first winner on ties, matching the stable ranking.
                 winner = best_score is None or (statistic > best_score if descending else statistic < best_score)
                 if return_result or winner:
                     wavelengths = rw[overlap][valid]
                     summary = FitSummary(
-                        label=template.label, statistic=float(statistic),
+                        label=candidate.source.label, statistic=float(statistic),
                         scale_factor=float(scale), offset=float(offset),
                         degrees_of_freedom=len(y) - n_params,
                         wavelength_range=(float(wavelengths[0]), float(wavelengths[-1])),
@@ -642,13 +686,21 @@ class SED:
                             rw[overlap], best_residuals.copy(), sigma, valid, metric, summary)
 
                 if verbose:
-                    print(f"Compared {reference.label} with {template.label}, statistic = {statistic:e}")
+                    print(f"Compared {reference0.label} with {candidate.source.label}, statistic = {statistic:e}")
 
         results.sort(key=lambda x: x[0], reverse=descending)
-        self.results = results
+        for statistic, source, candidate, scale, offset, bounds in results:
+            reference = copy(source)
+            if bounds is None:
+                reference.data = source.data.copy()
+            else:
+                wave = _values(source.data["Wavelength"])
+                reference.data = source.data[(wave >= bounds[0]) & (wave <= bounds[1])]
+            template = candidate.fitted(scale, offset, bounds, normalize)
+            self.results.append([statistic, reference, template])
         best_match = None
         number_of_results = 0
-        for result in results:
+        for result in self.results:
             statistic = result[0]
             if number_of_results == 0:
                 reference = result[1]
@@ -723,7 +775,7 @@ class SED:
         if not len(ref_flux) or (metric in ("reduced-chi2", "student-t") and dof <= 0):
             return np.nan
         if metric == "reduced-chi2":
-            return np.sum(((ref_flux - tpl_flux) / ref_uncertainty) ** 2) / dof
+            return np.sum(((ref_flux - tpl_flux) / ref_uncertainty) ** 2, axis=-1) / dof
 
         elif metric == "student-t":
             effective = np.hypot(ref_uncertainty, 0.02 * ref_flux)

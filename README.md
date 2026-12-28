@@ -509,6 +509,29 @@ a spectrum constructed from quantities). Later plot conversions can change
 the shared `best_match` object. The `omitted_bands` tuple records deliberate
 photometric omissions only.
 
+#### Fitting large template libraries
+
+By default, `sed.results` retains full reference and template spectra for every
+valid fit. To keep only the best few pairs while ranking the entire library,
+use the following options.
+
+```python
+result = sed.compare(spectrum, templates, number_of_matches=3,
+                     return_result=True, retain_results=False)
+```
+
+With a successful fit, `result.ranking` still contains every valid summary.
+Band subsets are generated as needed. Monte Carlo runs automatically retain
+only each draw's winner and reuse interpolated templates within the run
+when the wavelength grid is fixed. Complete, modest-sized grids also support
+batched weighted chi-squared fitting without a free offset. For small jobs,
+`n_jobs=1` can be faster because it avoids starting worker processes.
+
+Run `PYTHONPATH=src python scripts/benchmark_flux.py` from the repository root
+to time one comparison and ten seeded draws with one and two workers.
+The benchmark uses 40 synthetic templates with 1,024 samples each and
+reports the median of three runs after a warm-up.
+
 #### Plotting fit residuals
 
 Use `number_of_matches` to overlay the top templates. The lower panel always
